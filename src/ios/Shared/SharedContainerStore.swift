@@ -18,9 +18,21 @@ enum SharedContainerStore {
         AppDirectories.appGroupContainer(appGroupID)?
             .appendingPathComponent("ShareExtension", isDirectory: true)
         #else
-        FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: appGroupID)?
-            .appendingPathComponent("ShareExtension", isDirectory: true)
+        if let container = FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
+            return container.appendingPathComponent("ShareExtension", isDirectory: true)
+        }
+        // No App Group entitlement (self-signed build): fall back to a
+        // sandbox-local directory, mirroring AppDirectories.appGroupContainer,
+        // instead of nil — nil silently killed every share-injection path.
+        // The Share Extension itself always has the group, so this branch
+        // only runs in the main app.
+        let fallback = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("AppGroup/ShareExtension", isDirectory: true)
+        if let fallback {
+            try? FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+        }
+        return fallback
         #endif
     }
 
