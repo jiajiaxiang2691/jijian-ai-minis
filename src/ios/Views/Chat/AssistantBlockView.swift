@@ -958,17 +958,16 @@ struct ThinkingBlockView: View {
         VStack(alignment: .leading, spacing: 0) {
             // Header
             HStack(spacing: 6) {
-                Image("ThinkingIcon")
-                    .resizable()
-                    .frame(width: 14, height: 14)
-                    .foregroundStyle(.blue)
-                Text(AppLocalized("Deep Thinking"))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.blue)
                 if isStreaming {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(.blue)
+                    ThinkingOrbLabel()
+                } else {
+                    Image("ThinkingIcon")
+                        .resizable()
+                        .frame(width: 14, height: 14)
+                        .foregroundStyle(.blue)
+                    Text(AppLocalized("Deep Thinking"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.blue)
                 }
                 Spacer()
                 // [T-thinking-count-beside-chevron] The character count sits at
