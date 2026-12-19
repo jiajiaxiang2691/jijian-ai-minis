@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.VpnLock
 import androidx.compose.material.icons.outlined.BarChart
@@ -88,6 +89,7 @@ fun SettingsScreen(
     onEnvVarsClick: () -> Unit = {},
     /** [T-net-android-phase2] Settings › Network › Network Routing. */
     onNetworkClick: () -> Unit = {},
+    onRemoteHostClick: () -> Unit = {},
     /** [FEAT-261021-04] The other rows of the Network section. */
     onTailscaleClick: () -> Unit = {},
     onProxiesClick: () -> Unit = {},
@@ -374,6 +376,14 @@ fun SettingsScreen(
                     subtitle = null,
                     onClick = onNetworkClick,
                     selected = selectedRow == "Network",
+                )
+                SettingsItem(
+                    icon = Icons.Outlined.Computer,
+                    iconColor = Color(0xFF19B3BF),
+                    title = "远程主机",
+                    subtitle = "连接电脑上的 dsh",
+                    onClick = onRemoteHostClick,
+                    selected = selectedRow == "RemoteHost",
                 )
                 SettingsItem(
                     icon = Icons.Outlined.VpnLock,
