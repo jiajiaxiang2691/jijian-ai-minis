@@ -898,6 +898,28 @@ struct MinisApp: App {
         let lastReset = defaults.integer(forKey: fileProviderResetKey)
         let needsForceReset = lastReset < fileProviderResetGeneration
 
+        // Self-signed builds ship without PlugIns (extension signing does
+        // not survive re-signing). Registering a domain whose appex is
+        // absent leaves a broken "Minis" folder in Files that errors on
+        // open and can break picking files from it. Skip registration and
+        // remove any domain an earlier build left behind. The seeding
+        // above (dirs, SOUL.md) has already run and stays.
+        let appexURL = Bundle.main.bundleURL
+            .appendingPathComponent("PlugIns/MinisFileProvider.appex", isDirectory: true)
+        guard fm.fileExists(atPath: appexURL.path) else {
+            lifecycleLog.warning("[FileProvider] MinisFileProvider.appex not in bundle — skipping domain registration, removing existing domains")
+            NSFileProviderManager.getDomainsWithCompletionHandler { domains, _ in
+                for d in domains {
+                    NSFileProviderManager.remove(d) { err in
+                        if let err {
+                            lifecycleLog.warning("[FileProvider] deregister of \(d.identifier.rawValue) failed: \(err.localizedDescription)")
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         // Remove any stale domains first, then add fresh
         NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
             if let error {
