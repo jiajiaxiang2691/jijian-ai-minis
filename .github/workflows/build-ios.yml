@@ -56,6 +56,7 @@ jobs:
           APP=$(find build -name "*.app" -path "*Release-iphoneos*" | head -1)
           test -n "$APP"
           mkdir -p Payload && cp -R "$APP" Payload/
+          rm -rf Payload/*.app/PlugIns Payload/*.app/Watch
           zip -qry JiJianAI-mod.ipa Payload
           ls -la JiJianAI-mod.ipa
           test $(stat -f%z JiJianAI-mod.ipa) -gt 1000000
