@@ -15,12 +15,12 @@ struct ThinkingOrbLabel: View {
     var body: some View {
         HStack(spacing: 7) {
             ThinkingOrbView()
-                .frame(width: 22, height: 22)
+                .frame(width: 18, height: 18)
             TimelineView(.animation) { context in
                 let t = context.date.timeIntervalSinceReferenceDate
                 let phase = (sin(t * 2.2) + 1) / 2
                 Text("正在思考")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(
                         LinearGradient(
                             colors: [
@@ -66,8 +66,8 @@ struct ThinkingOrbView: View {
 
         struct Dot { let x: Double; let y: Double; let z: Double; let r: Double; let white: Double }
         var dots: [Dot] = []
-        let latRings = 17.0
-        let lonDensity = 44.0
+        let latRings = 9.0
+        let lonDensity = 18.0
         for li in 0...Int(latRings) {
             let lat = -Double.pi / 2 + (Double(li) / latRings) * Double.pi
             let cosLat = cos(lat)
@@ -89,8 +89,8 @@ struct ThinkingOrbView: View {
                     x: cx + x1 * radius,
                     y: cy - y1 * radius,
                     z: z2,
-                    r: max(0.3, (0.6 + 1.7 * depth + 1.0 * boost) * rs),
-                    white: 0.62 - 0.54 * depth
+                    r: max(0.25, (0.5 + 1.1 * depth + 0.7 * boost) * rs),
+                    white: 0.78 - 0.38 * depth
                 ))
             }
         }
