@@ -28,7 +28,7 @@ jobs:
           key: ios-deps-${{ hashFiles('deps/*.sh', '.gitmodules') }}
       - name: 装工具链
         run: |
-          brew install ninja llvm libarchive pkg-config go
+          brew install ninja llvm lld libarchive pkg-config go
           pip3 install --break-system-packages meson || pip3 install meson
           xcodebuild -downloadComponent MetalToolchain || true
           xcrun -sdk iphoneos metal --version || true
