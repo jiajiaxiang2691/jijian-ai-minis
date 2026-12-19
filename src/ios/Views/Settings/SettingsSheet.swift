@@ -296,6 +296,11 @@ struct SettingsSheet: View {
                     NavigationLink(value: SettingsDestination.network) {
                         settingsRow("Network Routing", symbol: "network", color: .indigo)
                     }
+                    NavigationLink {
+                        RemoteHostView()
+                    } label: {
+                        settingsRow("远程主机", symbol: "desktopcomputer", color: .teal)
+                    }
                     NavigationLink(value: SettingsDestination.proxies) {
                         settingsRow("Proxies", symbol: "arrow.triangle.branch", color: .orange)
                     }
