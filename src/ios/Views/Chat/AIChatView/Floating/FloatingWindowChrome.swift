@@ -62,13 +62,7 @@ private struct FloatingFoldReader: View {
         .allowsHitTesting(false)
     }
 
-    private func folds(_ proxy: GeometryProxy) -> [CGRect] {
-        guard #available(iOS 27.1, *) else { return [] }
-        let width = proxy.size.width
-        return proxy.reservedRegions(kind: .division).filter(\.isActive).map(\.frame).map { f in
-            direction == .rightToLeft ? CGRect(x: width - f.maxX, y: f.minY, width: f.width, height: f.height) : f
-        }
-    }
+    private func folds(_ proxy: GeometryProxy) -> [CGRect] { [] }
 
     private func report(_ proxy: GeometryProxy) {
         FloatingWindowStore.shared.setFolds(folds(proxy))
