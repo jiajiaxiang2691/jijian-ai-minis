@@ -196,6 +196,7 @@ object Routes {
     const val AGENT_TOOLS = "agent_tools"
     /** [T-mcp-integration-android] MCP Integrations management screen. */
     const val MCP = "mcp"
+    const val REMOTE_HOST = "remote_host"
     /** [T-soul-md] SOUL.md editor. */
     const val SOUL = "soul"
     const val MEMORY_FILE_EDIT = "memory_file/{fileName}/{isGlobal}"
@@ -694,6 +695,10 @@ fun AppNavigation(
             } else {
                 SettingsListPane(navController, split = false)
             }
+        }
+
+        composable(Routes.REMOTE_HOST) {
+            com.openminis.app.ui.remotehost.RemoteHostScreen(onBack = { navController.safePopBackStack() })
         }
 
         composable(Routes.BACKUP) { entry ->
