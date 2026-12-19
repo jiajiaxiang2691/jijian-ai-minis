@@ -1234,14 +1234,7 @@ internal fun ThinkingBlock(block: AssistantBlock, isStreaming: Boolean, isLast: 
                 },
         ) {
             if (isStreaming && block.toolStatus != ToolBlockStatus.SUCCESS) {
-                // iOS: ProgressView().controlSize(.mini) while streaming
-                // [T-android-decorative-anim-perf] See DecorativeAnimation.kt.
-                DecorativeSpinner(
-                    color = thinkingBlue,
-                    modifier = Modifier.size(13.dp),
-                    strokeWidth = 1.5.dp,
-                )
-                Spacer(modifier = Modifier.width(6.dp))
+                ThinkingOrbLabel()
             } else {
                 Icon(
                     imageVector = Icons.Default.Psychology,
@@ -1250,13 +1243,13 @@ internal fun ThinkingBlock(block: AssistantBlock, isStreaming: Boolean, isLast: 
                     modifier = Modifier.size(14.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.chat_thinking_block_title),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = thinkingBlue,
+                )
             }
-            Text(
-                text = stringResource(R.string.chat_thinking_block_title),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = thinkingBlue,
-            )
             Spacer(modifier = Modifier.weight(1f))
             if (charCount > 0) {
                 Text(
