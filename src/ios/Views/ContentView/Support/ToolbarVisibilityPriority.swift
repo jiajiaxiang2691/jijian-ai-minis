@@ -17,25 +17,12 @@ enum MinisToolbarPriority {
     /// Above every other item: the last to leave the bar.
     case highest
 
-    @available(iOS 27.0, *)
-    fileprivate var system: ToolbarItemVisibilityPriority {
-        switch self {
-        case .low: .low
-        case .standard: .automatic
-        case .high: .high
-        case .highest: ToolbarItemVisibilityPriority(higherThan: .high)
-        }
-    }
 }
 
 extension ToolbarContent {
     /// See `MinisToolbarPriority`.
     @ToolbarContentBuilder
     func minisVisibilityPriority(_ priority: MinisToolbarPriority) -> some ToolbarContent {
-        if #available(iOS 27.0, *) {
-            self.visibilityPriority(priority.system)
-        } else {
-            self
-        }
+        self
     }
 }

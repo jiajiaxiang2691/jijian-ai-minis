@@ -1054,7 +1054,6 @@ struct ChatNavMenuBarItemInstaller: UIViewRepresentable {
             // iPhone Duo's outer screen with the toolbar in its side strip);
             // and the page's main menu stays in the bar before anything else.
             item.title = AppLocalized("More options")
-            if #available(iOS 27.0, *) { item.visibilityPriority = .high }
             item.menu = ChatTrailingMenuButton.buildMenu(key: menu.key, coordinator: inner)
             inner.lastKey = menu.key
 
@@ -1077,11 +1076,6 @@ struct ChatNavMenuBarItemInstaller: UIViewRepresentable {
             }
             // When the column runs out of room, Share goes to the system
             // overflow first, then Search; "..." stays in the bar above both.
-            if #available(iOS 27.0, *) {
-                searchItem.visibilityPriority = .high
-                shareItem.visibilityPriority = .standard
-                item.visibilityPriority = UIBarButtonItemVisibilityPriority(higherThan: .high)
-            }
         }
 
         /// [UI-261025-01] The items this installer owns, outermost first: on a
@@ -1096,9 +1090,7 @@ struct ChatNavMenuBarItemInstaller: UIViewRepresentable {
         /// rebuilds the menu (with or without the two actions) and the bar.
         func refreshVerticalBar(from view: UIView) {
             var vertical = false
-            if #available(iOS 27.1, *) {
-                vertical = view.traitCollection.verticalBarEdge != .unspecified
-            }
+
             guard vertical != usesVerticalBar else { return }
             usesVerticalBar = vertical
             installGate.reset()
