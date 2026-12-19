@@ -1608,7 +1608,11 @@ struct AIChatView: View {
         }
         .fileImporter(
             isPresented: $showDocumentPicker,
-            allowedContentTypes: [.image, .pdf, .plainText, .json, .sourceCode, .presentation, .spreadsheet, .data],
+            // [.item]: extensionless / unknown-type files (e.g. a file named
+            // just "app" from another app's folder) conform to no narrower
+            // type; with the old list the picker showed them selected but
+            // tapping Open silently returned nothing.
+            allowedContentTypes: [.item],
             allowsMultipleSelection: true
         ) { [vm] result in
             // [INV-261022-05] `[vm]`, not `self`: see the .onReceive pair below.
@@ -1619,6 +1623,7 @@ struct AIChatView: View {
                 }
             case .failure(let error):
                 minisLogger.error("File import failed: \(error.localizedDescription)")
+                vm.errorMessage = AppLocalized("Couldn't add that file: \(error.localizedDescription)")
             }
         }
         // [T-minisurl-wrong-active-session] A draft opened from the UI has
