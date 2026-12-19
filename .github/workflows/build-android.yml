@@ -1,0 +1,61 @@
+# 极简AI魔改版 安卓构建（草稿，未上传）
+# 依据 OpenMinis BUILDING.md Android 节：JDK17、compileSdk36、NDK r28+、Go1.25+gomobile、CMake3.22.1
+name: Build APK (OpenMinis mod)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: 装 NDK/CMake/gomobile
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-36" || true
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          gomobile init
+      - name: 缓存 deps 产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps/build
+            src/android/app/src/main/assets
+            src/android/app/src/main/jniLibs
+            src/android/app/libs
+          key: android-deps-${{ hashFiles('deps/*.sh', 'scripts/prepare_android_sandbox.sh', '.gitmodules') }}
+      - name: 构建原生依赖
+        run: |
+          ./deps/build_proot.sh
+          ./scripts/prepare_android_sandbox.sh
+          ./deps/build_rclone_android.sh
+          mkdir -p src/android/app/libs && cp deps/build/rclone/rclone.aar src/android/app/libs/
+          cp src/android/app/provider-customization.properties.example src/android/app/provider-customization.properties
+      - name: Gradle 打包（Release 用 debug 签名，可直接装）
+        working-directory: src/android
+        run: ./gradlew :app:assembleRelease --stacktrace
+      - name: 收集 APK 并核验
+        run: |
+          APK=$(find src/android -name "*.apk" -path "*release*" | head -1)
+          test -n "$APK" && cp "$APK" JiJianAI-mod.apk
+          ls -la JiJianAI-mod.apk
+          test $(stat -c%s JiJianAI-mod.apk) -gt 1000000
+      - name: 发 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mod-apk-${{ github.run_number }}
+          name: 极简AI魔改版 安卓 build ${{ github.run_number }}
+          files: JiJianAI-mod.apk
