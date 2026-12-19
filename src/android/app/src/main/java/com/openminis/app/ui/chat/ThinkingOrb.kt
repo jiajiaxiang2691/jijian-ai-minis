@@ -53,12 +53,12 @@ internal fun ThinkingOrbLabel() {
         label = "t",
     )
     Row(verticalAlignment = Alignment.CenterVertically) {
-        ThinkingOrb(t = t.toDouble(), modifier = Modifier.size(22.dp))
+        ThinkingOrb(t = t.toDouble(), modifier = Modifier.size(18.dp))
         Spacer(modifier = Modifier.width(7.dp))
         val phase = (sin(t.toDouble() * 2.2) + 1) / 2
         Text(
             text = "正在思考",
-            fontSize = 13.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.Medium,
             style = TextStyle(
                 brush = Brush.horizontalGradient(
@@ -93,8 +93,8 @@ internal fun ThinkingOrb(t: Double, modifier: Modifier = Modifier) {
 
         data class Dot(val x: Double, val y: Double, val z: Double, val r: Double, val white: Double)
         val dots = mutableListOf<Dot>()
-        val latRings = 17.0
-        val lonDensity = 44.0
+        val latRings = 9.0
+        val lonDensity = 18.0
         for (li in 0..latRings.toInt()) {
             val lat = -PI / 2 + (li / latRings) * PI
             val cosLat = cos(lat)
@@ -117,8 +117,8 @@ internal fun ThinkingOrb(t: Double, modifier: Modifier = Modifier) {
                         x = cx + x1 * radius,
                         y = cy - y1 * radius,
                         z = z2,
-                        r = max(0.3, (0.6 + 1.7 * depth + 1.0 * boost) * rs),
-                        white = 0.62 - 0.54 * depth,
+                        r = max(0.25, (0.5 + 1.1 * depth + 0.7 * boost) * rs),
+                        white = 0.78 - 0.38 * depth,
                     ),
                 )
             }
