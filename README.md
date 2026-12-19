@@ -1,3 +1,9 @@
+# 极简AI（魔改版）
+
+> 本仓库是「极简AI」魔改版，基于开源项目 [OpenMinis](https://github.com/OpenMinis/OpenMinis) 修改，遵循 GPL-3.0 协议。原项目版权与声明保留如下，源码继续公开。
+
+---
+
 # OpenMinis
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
