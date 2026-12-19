@@ -519,15 +519,50 @@ extension AIChatViewModel {
     func addFileAttachment(from sourceURL: URL, originalDate: Date? = nil) {
         let fm = FileManager.default
         let dir = attachmentCacheDir
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-
         let fileName = sourceURL.lastPathComponent
         let destURL = dir.appendingPathComponent("\(UUID().uuidString.prefix(8))_\(fileName)")
         do {
-            // sourceURL may be security-scoped
+            // No try? here: a failed createDirectory used to surface only as
+            // the copy failing later, both swallowed — the user tapped Open
+            // in the picker and nothing happened, with no chip and no error.
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+            // sourceURL may be security-scoped (Files picker, another app's
+            // container). Hold the scope for the whole read.
             let accessed = sourceURL.startAccessingSecurityScopedResource()
             defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
-            try fm.copyItem(at: sourceURL, to: destURL)
+
+            // iCloud files that are not downloaded yet: kick the download so
+            // the coordinated read below can materialize the bytes.
+            if (try? sourceURL.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true {
+                try? fm.startDownloadingUbiquitousItem(at: sourceURL)
+            }
+
+            // Coordinated read: plain copyItem fails on some third-party
+            // FileProvider locations (and on not-yet-downloaded iCloud
+            // items) where a coordinated read succeeds. The accessor URL
+            // handed to the block may differ from sourceURL — read from it.
+            var coordinationError: NSError?
+            var copyError: Error?
+            NSFileCoordinator().coordinate(readingItemAt: sourceURL, options: [], error: &coordinationError) { readURL in
+                do {
+                    try fm.copyItem(at: readURL, to: destURL)
+                } catch {
+                    copyError = error
+                }
+            }
+            if let coordinationError {
+                throw coordinationError
+            }
+            if let copyError {
+                // Last resort: read the bytes and write them ourselves.
+                // Covers providers whose copy path is broken but whose
+                // contents are readable.
+                logger.warning("copyItem failed for \(fileName) (\(copyError.localizedDescription)); falling back to Data read")
+                try? fm.removeItem(at: destURL)
+                let data = try Data(contentsOf: sourceURL)
+                try data.write(to: destURL, options: .atomic)
+            }
 
             if let date = originalDate {
                 try? fm.setAttributes([.creationDate: date, .modificationDate: date], ofItemAtPath: destURL.path)
@@ -559,6 +594,16 @@ extension AIChatViewModel {
             attachments.append(InputAttachment(fileName: fileName, cacheURL: destURL, kind: kind))
         } catch {
             logger.error("Failed to cache file attachment: \(error.localizedDescription)")
+            // Visible failure, not a silent no-op: a failed chip the user
+            // can dismiss (same pattern as photo placeholders) plus the
+            // top error banner with the reason.
+            attachments.append(InputAttachment(
+                fileName: fileName,
+                cacheURL: URL(fileURLWithPath: "/dev/null"),
+                kind: .document,
+                loadState: .failed
+            ))
+            errorMessage = AppLocalized("Couldn't add \(fileName): \(error.localizedDescription)")
         }
     }
 
