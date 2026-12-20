@@ -462,6 +462,9 @@ enum LLMProviderFactory {
             )
             provider.customBaseURL = customBase
             provider.appendV1Suffix = appendV1
+            // Fixed Chat Completions route, as on Android: OAuth-compatible
+            // instances other than Copilot never learn a route from a refusal.
+            provider.endpointLearningDisabled = true
             return provider
         }
     }
@@ -492,6 +495,9 @@ enum LLMProviderFactory {
             )
             provider.customBaseURL = customBase
             provider.appendV1Suffix = appendV1
+            // Fixed Chat Completions route, as on Android: OAuth-compatible
+            // instances other than Copilot never learn a route from a refusal.
+            provider.endpointLearningDisabled = true
             return provider
         }
     }
