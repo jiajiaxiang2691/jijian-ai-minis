@@ -608,16 +608,38 @@ class OpenAIProvider private constructor(
     private val endpointMemoryKey: String get() = EndpointRouting.Memory.key(basePath, model.id)
 
     /**
+     * Who may learn a route from a refusal: Copilot ([endpointByModel]) and
+     * plain API-key instances - the user who fills a Responses-only relay
+     * in as ordinary OpenAI. Other OAuth-compatible instances (xAI, Kimi)
+     * keep their fixed Chat Completions route, and the Codex backend is
+     * never re-routed.
+     */
+    private val canLearnEndpoint: Boolean get() = endpointByModel || !isOAuth
+
+    /**
      * [FIX-261114-46] The current model is reached through the Responses API
-     * although this is an OAuth-compatible instance: its `supported_endpoints`
-     * list it, or the endpoint refused it on Chat Completions earlier.
+     * although this instance was configured for Chat Completions: its
+     * `supported_endpoints` list it, or the endpoint refused it on Chat
+     * Completions earlier.
      */
     private val routesToResponsesByModel: Boolean
-        get() = endpointByModel &&
-            EndpointRouting.usesResponses(model, EndpointRouting.Memory.get(endpointMemoryKey))
+        get() = canLearnEndpoint && EndpointRouting.usesResponses(
+            model,
+            EndpointRouting.Memory.get(endpointMemoryKey),
+            honorListedResponses = endpointByModel,
+        )
 
-    /** Responses API at [basePath]: the per-instance switch, or the model's own route. */
-    private val useResponsesAPI: Boolean get() = responsesOptIn || routesToResponsesByModel
+    /**
+     * Responses API at [basePath]: what the endpoint itself taught us about
+     * this model wins over the per-instance switch (a relay that refused
+     * `/responses` as Chat-Completions-only must not be retried there just
+     * because the switch is on, and a Responses-only relay must be reached
+     * even when the user filled it in as a plain OpenAI instance), then the
+     * switch, then the model's own route.
+     */
+    private val useResponsesAPI: Boolean
+        get() = (if (canLearnEndpoint) EndpointRouting.Memory.get(endpointMemoryKey) else null)
+            ?: (responsesOptIn || routesToResponsesByModel)
 
     private val forceChatCompletions: Boolean get() = chatCompletionsOnly && !routesToResponsesByModel
 
@@ -1664,9 +1686,12 @@ class OpenAIProvider private constructor(
                 throw DeveloperInstructionsRejectedRetry(mapped)
             }
             // [FIX-261114-46] The model is not served through the API this
-            // request used (Copilot: `unsupported_api_for_model`). Remember
-            // the other one for it and let the caller re-send, once.
-            if (endpointByModel && !isCodexImageModel &&
+            // request used (Copilot: `unsupported_api_for_model`; a
+            // Responses-only relay: HTTP 404 `unsupported_endpoint`).
+            // Remember the other one for it and let the caller re-send,
+            // once. Not for the Codex backend (its route is fixed) or
+            // Azure (deployment routing is the user's explicit setup).
+            if (canLearnEndpoint && !isAzure && !isCodexImageModel &&
                 EndpointRouting.refusedApi(response.code, errorBody, sentToResponses = !chatCompletions)
             ) {
                 EndpointRouting.Memory.record(endpointMemoryKey, usesResponses = chatCompletions)
