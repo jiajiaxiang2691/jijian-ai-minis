@@ -260,6 +260,126 @@ final class OpenAIProvider: LLMProvider {
     /// Used by the "Responses API" provider type for third-party Responses-compatible endpoints.
     var forceResponsesAPI: Bool = false
 
+    /// Set by the factory for OAuth-compatible instances whose route is
+    /// fixed (xAI / Kimi OAuth), mirroring Android's `endpointByModel`
+    /// gate: they never learn a route from a refusal. Plain API-key
+    /// instances and Copilot may - a Responses-only relay filled in as
+    /// ordinary OpenAI is recognised from its refusal and re-sent through
+    /// `/responses` (see `endpointRefusedAPI`).
+    var endpointLearningDisabled: Bool = false
+
+    /// What an endpoint taught us about a model, per base URL + model, for
+    /// the life of the process (Android `EndpointRouting.Memory`). Not
+    /// persisted: a stale lesson must not outlive the configuration that
+    /// produced it for long.
+    private static var learnedEndpointUsesResponses: [String: Bool] = [:]
+    private static let learnedEndpointLock = NSLock()
+
+    private var endpointMemoryKey: String {
+        "\(customBaseURL ?? "https://api.openai.com")|\(appendV1Suffix)|\(model.id)"
+    }
+
+    /// Whether this instance may learn its route from an explicit
+    /// API-mismatch refusal. Never for Azure (deployment routing is the
+    /// user's explicit setup) or the ChatGPT/Codex backend (fixed route).
+    var canLearnEndpoint: Bool {
+        !endpointLearningDisabled && !isAzure
+            && !(isOAuth && customBaseURL == nil && !forceResponsesAPI)
+    }
+
+    var learnedUsesResponses: Bool? {
+        guard canLearnEndpoint else { return nil }
+        Self.learnedEndpointLock.lock()
+        defer { Self.learnedEndpointLock.unlock() }
+        return Self.learnedEndpointUsesResponses[endpointMemoryKey]
+    }
+
+    func forgetLearnedEndpoint() {
+        Self.learnedEndpointLock.lock()
+        Self.learnedEndpointUsesResponses.removeValue(forKey: endpointMemoryKey)
+        Self.learnedEndpointLock.unlock()
+    }
+
+    /// Thrown before anything was emitted when the endpoint refused the
+    /// API the request used; the caller re-sends once through the other
+    /// one (the lesson is already recorded). Mirrors Android
+    /// `EndpointMismatchRetry`.
+    struct EndpointMismatchRetry: Error {
+        let original: Error
+    }
+
+    /// If `statusCode`/`body` is an explicit refusal of the API just used,
+    /// record the other API for this model and return true.
+    func recordEndpointRefusal(statusCode: Int, body: String, sentToResponses: Bool) -> Bool {
+        guard canLearnEndpoint,
+              Self.endpointRefusedAPI(statusCode: statusCode, body: body, sentToResponses: sentToResponses)
+        else { return false }
+        Self.learnedEndpointLock.lock()
+        Self.learnedEndpointUsesResponses[endpointMemoryKey] = !sentToResponses
+        Self.learnedEndpointLock.unlock()
+        logger.info("[endpoint_mismatch] model=\(model.id) refused on \(sentToResponses ? "/responses" : "/chat/completions"); re-sending through the other API")
+        return true
+    }
+
+    /// The endpoint refused the model for the API the request used: true
+    /// when the other API should be tried. Only a refusal that names the
+    /// API mismatch counts - a plain 404 (mistyped address or model) or
+    /// any other error would be refused by the other API too.
+    ///
+    /// Copilot refuses with HTTP 400 `unsupported_api_for_model`. A
+    /// Responses-only relay (Jarvis and kin) refuses Chat Completions
+    /// with HTTP 404, code `unsupported_endpoint`, saying it only
+    /// supports the Responses API (`wire_api = "responses"`); that
+    /// wording is explicit enough to switch on at 400 or 404, while the
+    /// generic Copilot phrasing stays 400-only. The mirror image (a
+    /// Chat-Completions-only relay refusing `/responses`) switches back.
+    /// Direction matters: a "Responses only" body is never a reason to
+    /// leave the Responses API. Mirrors Android `EndpointRouting`.
+    static func endpointRefusedAPI(statusCode: Int, body: String, sentToResponses: Bool) -> Bool {
+        guard statusCode == 400 || statusCode == 404 else { return false }
+        let text = body.lowercased()
+        func has(_ phrases: [String]) -> Bool { phrases.contains { text.contains($0) } }
+        func wireAPI(_ value: String) -> Bool {
+            text.range(of: "wire_api[^a-z]{0,6}\(value)", options: .regularExpression) != nil
+        }
+
+        let responsesOnly = has([
+            "only supports the responses", "only support the responses",
+            "only supported in the responses api", "only supported via the responses api",
+            "only accessible via the /responses endpoint",
+            "只支持 responses", "只支持responses",
+            "不支持 chat completions", "不支持chat completions",
+            "does not support chat completions", "doesn't support chat completions",
+            "chat completions is not supported", "chat completions are not supported",
+        ]) || wireAPI("responses")
+        let chatOnly = has([
+            "only supports chat completions", "only support chat completions",
+            "only supports the chat completions",
+            "only supported in the chat completions api",
+            "only supported via the chat completions api",
+            "only accessible via the /chat/completions endpoint",
+            "只支持 chat completions", "只支持chat completions",
+            "不支持 responses", "不支持responses",
+            "does not support responses", "doesn't support responses",
+            "responses is not supported", "responses are not supported",
+        ]) || wireAPI("chat")
+
+        if !sentToResponses {
+            if responsesOnly { return true }
+            if text.contains("unsupported_endpoint") && text.contains("responses") && !chatOnly { return true }
+        } else {
+            if chatOnly && !responsesOnly { return true }
+            if text.contains("unsupported_endpoint") && text.contains("chat completions") && !responsesOnly { return true }
+        }
+
+        guard statusCode == 400 else { return false }
+        if text.contains("unsupported_api_for_model") { return true }
+        let used = sentToResponses ? "/responses" : "/chat/completions"
+        if text.contains("not accessible via the \(used) endpoint") { return true }
+        if text.contains("not supported via the \(used) endpoint") { return true }
+        return false
+    }
+
     /// [T-ios-azure-openai] Azure OpenAI mode. When true:
     ///   • auth uses the `api-key:` header instead of `Authorization: Bearer`;
     ///   • the request URL is built from the user-supplied Azure base URL, which
@@ -567,6 +687,34 @@ final class OpenAIProvider: LLMProvider {
         maxTokens: Int,
         temperature: Double?
     ) async throws -> LLMResponse {
+        // Re-send once through the other API when the endpoint refused
+        // the one this instance was configured for (Responses-only relay
+        // filled in as ordinary OpenAI, or the mirror image). The lesson
+        // is recorded before the throw, so the retry routes correctly;
+        // if the other API refuses too, drop the lesson and surface the
+        // first error. Mirrors Android `retryOnEndpointMismatch`.
+        do {
+            return try await sendMessageOnce(
+                messages: messages, systemPrompt: systemPrompt,
+                maxTokens: maxTokens, temperature: temperature)
+        } catch let first as EndpointMismatchRetry {
+            do {
+                return try await sendMessageOnce(
+                    messages: messages, systemPrompt: systemPrompt,
+                    maxTokens: maxTokens, temperature: temperature)
+            } catch is EndpointMismatchRetry {
+                forgetLearnedEndpoint()
+                throw first.original
+            }
+        }
+    }
+
+    private func sendMessageOnce(
+        messages: [LLMMessage],
+        systemPrompt: String?,
+        maxTokens: Int,
+        temperature: Double?
+    ) async throws -> LLMResponse {
         let useChat = usesChatCompletionsAPI
 
         // [T-codex-oauth-mandatory-stream] Codex OAuth backend rejects
@@ -631,7 +779,12 @@ final class OpenAIProvider: LLMProvider {
         // exact prose stream the same as a streamMessage caller would
         // see.
         let isCodexOAuthBackend = !useChat && !forceResponsesAPI && isOAuth && customBaseURL == nil
-        if isCodexOAuthBackend {
+        // A custom-base Responses relay may likewise refuse
+        // `stream: false` outright (Jarvis: 400 `stream_required`), so
+        // non-streaming callers on a third-party Responses endpoint are
+        // bridged through the stream the same way. The official API-key
+        // endpoint (no custom base) keeps the plain POST.
+        if isCodexOAuthBackend || (!useChat && customBaseURL != nil) {
             return try await sendMessageViaStream(
                 messages: messages,
                 systemPrompt: systemPrompt,
@@ -654,7 +807,11 @@ final class OpenAIProvider: LLMProvider {
 
         guard (200..<300).contains(statusCode) else {
             let body = String(data: data, encoding: .utf8) ?? ""
-            throw mapHTTPError(statusCode: statusCode, body: body, response: response)
+            let mapped = mapHTTPError(statusCode: statusCode, body: body, response: response)
+            if recordEndpointRefusal(statusCode: statusCode, body: body, sentToResponses: !useChat) {
+                throw EndpointMismatchRetry(original: mapped)
+            }
+            throw mapped
         }
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
@@ -703,6 +860,31 @@ final class OpenAIProvider: LLMProvider {
         maxTokens: Int,
         temperature: Double?
     ) async throws -> AsyncThrowingStream<LLMStreamChunk, Error> {
+        // Same one-shot re-send through the other API as `sendMessage`;
+        // the refusal is thrown before the stream exists, so nothing has
+        // been emitted when the retry starts.
+        do {
+            return try await streamMessageOnce(
+                messages: messages, systemPrompt: systemPrompt,
+                maxTokens: maxTokens, temperature: temperature)
+        } catch let first as EndpointMismatchRetry {
+            do {
+                return try await streamMessageOnce(
+                    messages: messages, systemPrompt: systemPrompt,
+                    maxTokens: maxTokens, temperature: temperature)
+            } catch is EndpointMismatchRetry {
+                forgetLearnedEndpoint()
+                throw first.original
+            }
+        }
+    }
+
+    private func streamMessageOnce(
+        messages: [LLMMessage],
+        systemPrompt: String?,
+        maxTokens: Int,
+        temperature: Double?
+    ) async throws -> AsyncThrowingStream<LLMStreamChunk, Error> {
         let useChat = usesChatCompletionsAPI
         let serialized = messages.map { useChat ? Self.openAIMessageDict($0) : Self.responsesAPIMessageDict($0) }
         let request = try await buildRequest(
@@ -727,7 +909,11 @@ final class OpenAIProvider: LLMProvider {
                 throw error
             }
             LLMCancelGate.shared.finishAndInvalidate(session, source: "openai.stream.http-error")   // [FIX-261103-11]
-            throw mapHTTPError(statusCode: statusCode, body: body, response: response)
+            let mapped = mapHTTPError(statusCode: statusCode, body: body, response: response)
+            if recordEndpointRefusal(statusCode: statusCode, body: body, sentToResponses: !useChat) {
+                throw EndpointMismatchRetry(original: mapped)
+            }
+            throw mapped
         }
 
         let streamTrace = trace.streamTrace   // [FEAT-261031-01] record only
@@ -1114,7 +1300,11 @@ final class OpenAIProvider: LLMProvider {
                 throw error
             }
             LLMCancelGate.shared.finishAndInvalidate(session, source: "openai.raw.http-error")   // [FIX-261103-11]
-            throw mapHTTPError(statusCode: statusCode, body: body, response: response)
+            let mapped = mapHTTPError(statusCode: statusCode, body: body, response: response)
+            if recordEndpointRefusal(statusCode: statusCode, body: body, sentToResponses: isResponsesAPI) {
+                throw EndpointMismatchRetry(original: mapped)
+            }
+            throw mapped
         }
 
         let streamTrace = trace.streamTrace   // [FEAT-261031-01] record only
@@ -1166,6 +1356,11 @@ final class OpenAIProvider: LLMProvider {
     /// True for API key mode and for manual OAuth with custom base URL,
     /// unless `forceResponsesAPI` is set (Responses API provider type).
     var usesChatCompletionsAPI: Bool {
+        // What the endpoint itself taught us about this model wins over
+        // the configured type: a Responses-only relay filled in as
+        // ordinary OpenAI goes to `/responses`, and a relay that refused
+        // `/responses` as Chat-Completions-only goes back to chat.
+        if let learned = learnedUsesResponses { return !learned }
         if forceResponsesAPI { return false }
         if !isOAuth { return true }
         // Manual OAuth with custom base URL uses Chat Completions API

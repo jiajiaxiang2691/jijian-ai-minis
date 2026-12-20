@@ -114,6 +114,38 @@ final class OpenAIAgentProvider: AgentProvider {
         maxTokens: Int,
         thinkingLevel: ThinkingLevel
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
+        // Re-send once through the other API when the endpoint refused
+        // the one this instance was configured for - a Responses-only
+        // relay (Jarvis: HTTP 404 `unsupported_endpoint` on
+        // `/chat/completions`) filled in as ordinary OpenAI, or the
+        // mirror image. The refusal is thrown by `streamRaw` before the
+        // stream exists, so nothing has been emitted; the lesson is
+        // already recorded, so the retry builds the other body shape.
+        // If the other API refuses too, drop the lesson and surface the
+        // first error. Mirrors Android `retryOnEndpointMismatch`.
+        do {
+            return try await streamAgentMessageOnce(
+                messages: messages, systemPrompt: systemPrompt, tools: tools,
+                maxTokens: maxTokens, thinkingLevel: thinkingLevel)
+        } catch let first as OpenAIProvider.EndpointMismatchRetry {
+            do {
+                return try await streamAgentMessageOnce(
+                    messages: messages, systemPrompt: systemPrompt, tools: tools,
+                    maxTokens: maxTokens, thinkingLevel: thinkingLevel)
+            } catch is OpenAIProvider.EndpointMismatchRetry {
+                provider.forgetLearnedEndpoint()
+                throw first.original
+            }
+        }
+    }
+
+    private func streamAgentMessageOnce(
+        messages: [AgentMessage],
+        systemPrompt: String?,
+        tools: [AgentToolDefinition],
+        maxTokens: Int,
+        thinkingLevel: ThinkingLevel
+    ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
         if provider.usesChatCompletionsAPI {
             return try await streamChatCompletions(messages: messages, systemPrompt: systemPrompt, tools: tools, maxTokens: maxTokens, thinkingLevel: thinkingLevel)
         } else {
