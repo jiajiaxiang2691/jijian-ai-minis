@@ -1606,25 +1606,25 @@ struct AIChatView: View {
                 }
             }
         }
-        .fileImporter(
-            isPresented: $showDocumentPicker,
-            // [.item]: extensionless / unknown-type files (e.g. a file named
-            // just "app" from another app's folder) conform to no narrower
-            // type; with the old list the picker showed them selected but
-            // tapping Open silently returned nothing.
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { [vm] result in
-            // [INV-261022-05] `[vm]`, not `self`: see the .onReceive pair below.
-            switch result {
-            case .success(let urls):
-                for url in urls {
-                    vm.addFileAttachment(from: url)
+        .sheet(isPresented: $showDocumentPicker) { [vm] in
+            // UIKit picker, not SwiftUI fileImporter: fileImporter silently
+            // returned nothing when the user tapped Open on unknown-type
+            // files (meta.db, extensionless "app") even with [.item].
+            // UIDocumentPickerViewController with asCopy hands back copies
+            // in a temp dir, no security scope needed. Captures [vm] only,
+            // never self (INV-261022-05 stale-copy UAF).
+            ChatDocumentPicker(
+                onPick: { urls in
+                    for url in urls {
+                        vm.addFileAttachment(from: url)
+                    }
+                },
+                onError: { error in
+                    minisLogger.error("File import failed: \(error.localizedDescription)")
+                    vm.errorMessage = AppLocalized("Couldn't add that file: \(error.localizedDescription)")
                 }
-            case .failure(let error):
-                minisLogger.error("File import failed: \(error.localizedDescription)")
-                vm.errorMessage = AppLocalized("Couldn't add that file: \(error.localizedDescription)")
-            }
+            )
+            .ignoresSafeArea()
         }
         // [T-minisurl-wrong-active-session] A draft opened from the UI has
         // sessionId nil at onAppear; when send() creates the real session,
@@ -2200,5 +2200,48 @@ struct AIChatView: View {
         // descendants (e.g. ToolCapsuleView's long-press menu) can react to
         // `vm.isProcessing` without threading the vm through every level.
         .environmentObject(vm)
+    }
+}
+
+/// UIKit document picker wrapper (see the .sheet above for why not
+/// SwiftUI fileImporter). asCopy = true: picked files are copied into a
+/// temporary directory owned by this app, so addFileAttachment reads plain
+/// local URLs even for unknown-type files from other apps' folders.
+struct ChatDocumentPicker: UIViewControllerRepresentable {
+    var onPick: ([URL]) -> Void
+    var onError: (Error) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onError: onError)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        var onPick: ([URL]) -> Void
+        var onError: (Error) -> Void
+
+        init(onPick: @escaping ([URL]) -> Void, onError: @escaping (Error) -> Void) {
+            self.onPick = onPick
+            self.onError = onError
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if urls.isEmpty {
+                onError(NSError(domain: "ChatDocumentPicker", code: 1,
+                                userInfo: [NSLocalizedDescriptionKey: "No file was returned by the picker."]))
+                return
+            }
+            onPick(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {}
     }
 }
