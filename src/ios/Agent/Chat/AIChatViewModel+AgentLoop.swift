@@ -316,6 +316,10 @@ extension AIChatViewModel {
         userAskAskedThisRun = false  // [T-user-ask-fallback]
         logger.info("[UserAsk] exposure=\(userAskDecision.exposed) deferred=\(userAskDecision.deferred) reason=\(userAskDecision.reason)")
         var tools = makeAgentTools()
+        // The fixed prompt/schema share is identical across ordinary tool-loop
+        // rounds. Re-estimate only when a model switch or helper wrap-up changes
+        // either input; retain the exact per-request value when it does change.
+        var fixedContextTokensDirty = true
         var helperWrapUpInjected = false
         // [FEAT-261028-04] The wrap-up above was for the time budget (not the
         // turn cap), so an extension may take it back.
@@ -620,6 +624,7 @@ extension AIChatViewModel {
                     if userSystemPrompt.hasPrefix(oldPrefix) {
                         userSystemPrompt = baseSystemPrompt + Self.modelPromptFragments(newEntry.model)
                             + String(userSystemPrompt.dropFirst(oldPrefix.count))
+                        fixedContextTokensDirty = true
                     } else {
                         logger.warning("🔀 model switch: system prompt prefix did not match — kept previous model fragments")
                     }
@@ -645,6 +650,7 @@ extension AIChatViewModel {
                     helperWrapUpInjected = false
                     helperWrapUpForBudget = false
                     tools = makeAgentTools()
+                    fixedContextTokensDirty = true
                 }
                 logger.info("[subagent_task] budget extended — wrap-up revoked turn=\(turnCount + 1)/\(turnCap)")
             }
@@ -653,6 +659,7 @@ extension AIChatViewModel {
                 helperWrapUpInjected = true
                 helperWrapUpForBudget = helperWrapUpRequested
                 tools = []
+                fixedContextTokensDirty = true
                 let note = Self.helperWrapUpPrompt(reason: helperWrapUpRequested ? .budget : .turns)
                 if let lastIdx = agentHistory.indices.last, agentHistory[lastIdx].role == .user {
                     agentHistory[lastIdx].parts.append(.text(note))
@@ -792,11 +799,15 @@ extension AIChatViewModel {
             // image bytes are removed first.
             trimOldImagesFromHistory()
 
-            // [T-ctx-measure-outbound] The system prompt and tool schemas ride
-            // on every request; measure them exactly for this iteration (they
-            // can change mid-loop, e.g. the helper wrap-up path) so the guards
-            // below and the calibration pair see the real fixed share.
-            contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)
+            // Fixed prompt/tool schema text is byte-for-byte stable through
+            // ordinary tool rounds. Re-measure on the first round and only
+            // after a model/prompt or wrap-up/tool-list transition; context
+            // history and provider reasoning capability are still measured
+            // per request below, so context safety and quality are unchanged.
+            if fixedContextTokensDirty {
+                contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)
+                fixedContextTokensDirty = false
+            }
             // [T-ctx-count-reasoning] Ask the provider that will send this
             // request whether past reasoning rides along; refreshed every
             // iteration because a group fallback can swap the provider.
@@ -1210,6 +1221,7 @@ extension AIChatViewModel {
                 // use. This stayed on the model the run started with, which
                 // may since have been removed with its provider.
                 activeModel = newEntry.model
+                fixedContextTokensDirty = true
                 userSystemPrompt = baseSystemPrompt
                 if let capFragment = newEntry.model.capabilityPromptFragment {
                     userSystemPrompt += "\n\n" + capFragment
@@ -2221,6 +2233,7 @@ extension AIChatViewModel {
                     helperClosingNudgeSent = true
                     helperClosingAttempted = true
                     tools = []
+                    fixedContextTokensDirty = true
                     let nudge = AgentMessage(role: .user, parts: [.text(RawMessage.helperClosingNudgeText)])
                     let nudgeIdx = agentHistory.count
                     agentHistory.append(nudge)

@@ -12176,6 +12176,11 @@ class ChatViewModel(
         // [T-agent-wrapup-turn] Once true the tool list is withdrawn for the
         // rest of this run: a model with no tools can only answer in text.
         var helperWrapUpInjected = false
+        // Fixed prompt/schema text is stable across ordinary tool rounds. Cache
+        // its exact estimate for this run and invalidate when model routing or
+        // the tool-less wrap-up changes either input.
+        var fixedTokensPrompt: String? = null
+        var fixedTokensTools: List<AgentToolDefinition>? = null
         // [FEAT-261028-04] The wrap-up was for the time budget (not the turn
         // cap or the closing request), so an extension may take it back.
         var helperWrapUpForBudget = false
@@ -12417,10 +12422,12 @@ class ChatViewModel(
             // request; measure them for this iteration (the helper wrap-up path
             // drops the tools) so the guards and the calibration pair see the
             // real fixed share.
-            contextFixedTokens = ContextSizeMeter.estimateFixedTokens(
-                loopSystemPrompt,
-                if (helperWrapUpInjected) emptyList() else agentTools,
-            )
+            val fixedTools = if (helperWrapUpInjected) emptyList() else agentTools
+            if (fixedTokensPrompt != loopSystemPrompt || fixedTokensTools !== fixedTools) {
+                contextFixedTokens = ContextSizeMeter.estimateFixedTokens(loopSystemPrompt, fixedTools)
+                fixedTokensPrompt = loopSystemPrompt
+                fixedTokensTools = fixedTools
+            }
             effectiveContextWindowTokens()?.takeIf { it > 0 }?.let { window ->
                 offloadContextIfNeeded(
                     contextWindow = window,
@@ -13271,34 +13278,16 @@ class ChatViewModel(
                         val idx = allToolBlocks.indexOfFirst { it.id == toolInputId }
                         if (idx >= 0) {
                             val prev = allToolBlocks[idx]
-                            // Stream-parse partial JSON (mirrors iOS extractPartialStringValue):
-                            //   - pull "tool_title" out early so the pill header updates live
-                            //   - keep the raw accumulated JSON in toolArgs so detail-sheet
-                            //     renderers (extractShellCommand, args.optString("command"), …)
-                            //     can pick up fields as they appear.
-                            //   - leave content empty during streaming (real output arrives
-                            //     after ToolCallComplete).
-                            // [FIX-261031-16] `title` too: some models use it instead.
-                            val partialTitle = extractPartialStringValue("tool_title", chunk.accumulated)
-                                ?: extractPartialStringValue("title", chunk.accumulated)
-                            val liveTitle = when {
-                                !partialTitle.isNullOrEmpty() -> partialTitle
-                                prev.toolTitle.isNotEmpty() && prev.toolTitle != prev.toolName -> prev.toolTitle
-                                else -> friendlyToolTitle(prev.toolName)
-                            }
-                            allToolBlocks[idx] = prev.copy(
-                                toolArgs = chunk.accumulated,
-                                toolTitle = liveTitle,
-                                content = "",
-                            )
-                            // T256 tier 2: gate UI push by tool kind. file_write/file_edit
-                            // pump multi-KB JSON through the SSE — pushing every delta
-                            // pegs the UI thread for no readable benefit (the user can't
-                            // skim a partial JSON blob anyway). Mirrors iOS
-                            // AIChatViewModel.swift:6229-6259 (1s file / 200ms other).
-                            // Local state above is mutated unconditionally so when the
-                            // gate eventually opens — or ToolCallComplete force-flushes —
-                            // the latest accumulated args are pushed.
+                            // T256 tier 2: gate argument materialisation as well as
+                            // UI publication. `chunk.accumulated` is the entire JSON
+                            // buffer, not just this delta. Copying it into a new
+                            // AssistantBlock for every SSE fragment made large
+                            // file_write/file_edit calls allocate and traverse the
+                            // growing argument hundreds of times, even though the UI
+                            // only publishes these tools once per second. Keep the
+                            // block snapshot current at the display cadence; the
+                            // ToolCallComplete branch below always force-publishes the
+                            // exact final arguments before dispatch.
                             val toolName = prev.toolName
                             val isHeavyFileTool = toolName == "file_write" || toolName == "file_edit"
                             val gateMs = if (isHeavyFileTool) 1_000L else 200L
@@ -13307,6 +13296,21 @@ class ChatViewModel(
                             if (nowMs - lastTs >= gateMs) {
                                 if (isHeavyFileTool) lastFileToolInputMs = nowMs
                                 else lastOtherToolInputMs = nowMs
+                                // Parse the growing JSON only when a new snapshot
+                                // can actually be displayed. This avoids repeated
+                                // full-buffer scans on every tiny SSE delta.
+                                val partialTitle = extractPartialStringValue("tool_title", chunk.accumulated)
+                                    ?: extractPartialStringValue("title", chunk.accumulated)
+                                val liveTitle = when {
+                                    !partialTitle.isNullOrEmpty() -> partialTitle
+                                    prev.toolTitle.isNotEmpty() && prev.toolTitle != prev.toolName -> prev.toolTitle
+                                    else -> friendlyToolTitle(prev.toolName)
+                                }
+                                allToolBlocks[idx] = prev.copy(
+                                    toolArgs = chunk.accumulated,
+                                    toolTitle = liveTitle,
+                                    content = "",
+                                )
                                 withContext(Dispatchers.Main) {
                                     updateAssistantMessage(assistantId, accumulatedText + turnTextSb.toString(), true, allToolBlocks)
                                 }
@@ -20736,31 +20740,26 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
      * if the closing quote has not streamed yet.
      */
     private fun extractPartialStringValue(key: String, json: String): String? {
-        val patterns = listOf("\"$key\": \"", "\"$key\":\"")
-        for (p in patterns) {
-            val at = json.indexOf(p)
-            if (at < 0) continue
-            val after = json.substring(at + p.length)
-            return unescapePartialJsonString(findUnescapedEnd(after))
-        }
-        return null
-    }
+        val spaced = "\"$key\": \""
+        val compact = "\"$key\":\""
+        val spacedAt = json.indexOf(spaced)
+        val pattern = if (spacedAt >= 0) spaced else compact
+        val at = if (spacedAt >= 0) spacedAt else json.indexOf(compact)
+        if (at < 0) return null
 
-    /** Return substring up to the first unescaped `"`, or the whole string if none. */
-    private fun findUnescapedEnd(s: String): String {
-        var i = 0
-        val n = s.length
-        while (i < n) {
-            val c = s[i]
-            if (c == '\\') {
-                // Skip escaped character (could be `\"`, `\\`, `\n`, etc.)
-                i += 2
-                continue
+        // Scan the backing string by index rather than copying the entire tail
+        // (`substring(at + pattern.length)` was O(remaining JSON) on every delta,
+        // even when the title closed near the beginning of a huge file_write).
+        val start = at + pattern.length
+        var end = start
+        while (end < json.length) {
+            when (json[end]) {
+                '"' -> break
+                '\\' -> end = (end + 2).coerceAtMost(json.length)
+                else -> end++
             }
-            if (c == '"') return s.substring(0, i)
-            i++
         }
-        return s
+        return unescapePartialJsonString(json.substring(start, end))
     }
 
     /** Unescape common JSON string escapes. */

@@ -832,31 +832,37 @@ extension AIChatViewModel {
                 }
                 guard let (_, blk) = updateInfo else { continue }
 
+                // The provider emits `accumulated` as the whole JSON prefix on
+                // every delta. Convert it to UTF-8 once for all preview fields;
+                // the old path rebuilt this full byte array separately for the
+                // path, title, content, URL and command scans (O(fields × N)
+                // copying per UI refresh on large file_write/file_edit calls).
+                let accumulatedBytes = Array(accumulated.utf8)
                 // Update kind with path/command as soon as it's available in partial JSON.
                 let kindUpdate: AssistantBlockKind? = {
                     switch name {
                     case "file_write":
-                        if let path = extractPartialStringValue("path", from: accumulated) {
+                        if let path = extractPartialStringValue("path", from: accumulatedBytes) {
                             return .fileWriteTool(path: path)
                         }
                     case "file_edit":
-                        if let path = extractPartialStringValue("path", from: accumulated) {
+                        if let path = extractPartialStringValue("path", from: accumulatedBytes) {
                             return .fileEditTool(path: path)
                         }
                     case "file_read":
-                        if let path = extractPartialStringValue("path", from: accumulated) {
+                        if let path = extractPartialStringValue("path", from: accumulatedBytes) {
                             return .fileReadTool(path: path)
                         }
                     case "shell_execute":
-                        if let cmd = extractPartialStringValue("command", from: accumulated) {
+                        if let cmd = extractPartialStringValue("command", from: accumulatedBytes) {
                             return .shellTool(command: cmd)
                         }
                     case "browser_use":
-                        if let action = extractPartialStringValue("action", from: accumulated) {
+                        if let action = extractPartialStringValue("action", from: accumulatedBytes) {
                             return .browserTool(action: action)
                         }
                     case "read_image":
-                        if let path = extractPartialStringValue("path", from: accumulated) {
+                        if let path = extractPartialStringValue("path", from: accumulatedBytes) {
                             return .readImageTool(path: path)
                         }
                     default: break
@@ -864,12 +870,12 @@ extension AIChatViewModel {
                     return nil
                 }()
 
-                let (preview, desc) = toolInputPreview(name: name, json: accumulated)
-                let byteCount = accumulated.utf8.count
+                let (preview, desc) = toolInputPreview(name: name, bytes: accumulatedBytes)
+                let byteCount = accumulatedBytes.count
                 let partialURL: String? = (name == "browser_use")
-                    ? extractPartialStringValue("url", from: accumulated)
+                    ? extractPartialStringValue("url", from: accumulatedBytes)
                     : nil
-                let streamingContent: String? = (name == "file_write" || name == "file_edit") ? extractPartialStringValue("old_string", from: accumulated) ?? extractPartialStringValue("content", from: accumulated) : nil
+                let streamingContent: String? = (name == "file_write" || name == "file_edit") ? extractPartialStringValue("old_string", from: accumulatedBytes) ?? extractPartialStringValue("content", from: accumulatedBytes) : nil
                 let shouldScroll = now.timeIntervalSince(lastToolInputScroll) >= 0.10
                 if shouldScroll { lastToolInputScroll = now }
                 await MainActor.run {
@@ -1299,53 +1305,53 @@ extension AIChatViewModel {
     /// Without this, the LLM's first chunk (typically the `tool_title`
     /// property listed first in `propertyOrdering`) would be displayed
     /// in the terminal preview as literal `{"tool_title":"..."}`.
-    nonisolated private func toolInputPreview(name: String, json: String) -> (preview: String?, description: String?) {
+    nonisolated private func toolInputPreview(name: String, bytes: [UInt8]) -> (preview: String?, description: String?) {
         // [FIX-261031-16] `title` too: some models use it instead.
-        let desc = extractPartialStringValue("tool_title", from: json)
-            ?? extractPartialStringValue("title", from: json)
+        let desc = extractPartialStringValue("tool_title", from: bytes)
+            ?? extractPartialStringValue("title", from: bytes)
 
         // Try to extract the primary parameter value from partial JSON
         switch name {
         case "shell_execute":
-            if let val = extractPartialStringValue("command", from: json) {
+            if let val = extractPartialStringValue("command", from: bytes) {
                 return ("\(val)", desc)
             }
         case "file_read":
-            if let val = extractPartialStringValue("path", from: json) {
+            if let val = extractPartialStringValue("path", from: bytes) {
                 return ("Reading \(val)...", desc)
             }
         case "file_write":
-            let path = extractPartialStringValue("path", from: json)
-            let content = extractPartialStringValue("content", from: json)
+            let path = extractPartialStringValue("path", from: bytes)
+            let content = extractPartialStringValue("content", from: bytes)
             if let path, let content {
-                let bytes = content.utf8.count
-                if bytes > 100 {
-                    return ("Writing \(path)  (\(formatBytes(bytes)) received)", desc)
+                let byteCount = content.utf8.count
+                if byteCount > 100 {
+                    return ("Writing \(path)  (\(formatBytes(byteCount)) received)", desc)
                 } else {
                     return ("Writing \(path)...", desc)
                 }
             } else if let path {
                 return ("Writing \(path)...", desc)
             } else if let content {
-                let bytes = content.utf8.count
-                if bytes > 100 {
-                    return ("Writing...  (\(formatBytes(bytes)) received)", desc)
+                let byteCount = content.utf8.count
+                if byteCount > 100 {
+                    return ("Writing...  (\(formatBytes(byteCount)) received)", desc)
                 }
                 return ("Writing...", desc)
             }
         case "file_edit":
-            if let path = extractPartialStringValue("path", from: json) {
+            if let path = extractPartialStringValue("path", from: bytes) {
                 return ("Editing \(path)...", desc)
             }
             // No path yet — leave preview unchanged (don't return "Editing...",
             // which would also overwrite a previously-good preview when the
             // streaming is briefly between fields).
         case "browser_use":
-            if let action = extractPartialStringValue("action", from: json) {
+            if let action = extractPartialStringValue("action", from: bytes) {
                 let detail: String
-                if let url = extractPartialStringValue("url", from: json) {
+                if let url = extractPartialStringValue("url", from: bytes) {
                     detail = " \(url)"
-                } else if let sel = extractPartialStringValue("selector", from: json) {
+                } else if let sel = extractPartialStringValue("selector", from: bytes) {
                     detail = " \(sel)"
                 } else {
                     detail = ""
@@ -1353,7 +1359,7 @@ extension AIChatViewModel {
                 return ("Browser: \(action)\(detail)", desc)
             }
         case "read_image":
-            if let val = extractPartialStringValue("path", from: json) {
+            if let val = extractPartialStringValue("path", from: bytes) {
                 return ("Reading image \(val)...", desc)
             }
         default:
@@ -1365,27 +1371,22 @@ extension AIChatViewModel {
         return (nil, desc)
     }
 
-    /// Extract a partial string value for a key from potentially incomplete JSON.
-    /// Handles incomplete JSON like `{"key": "partial value...` (no closing quote).
-    ///
-    /// Operates on `UTF8View` byte-by-byte to avoid Swift `String` grapheme-cluster
-    /// iteration (which is O(scanned) per `index(after:)` for large strings) and
-    /// avoids any `String(substring)` copies on the input — only the matched value
-    /// is materialized as a new `String`. For typical LLM tool JSON (ASCII keys,
-    /// largely ASCII values with short escapes) this turns the per-delta cost from
-    /// O(N) memcpy + O(N) grapheme decode into O(N) byte scan with one allocation
-    /// sized to the value (not the whole accumulated buffer).
+    /// String convenience for callers outside the hot streaming path.
     nonisolated private func extractPartialStringValue(_ key: String, from json: String) -> String? {
-        let utf8 = json.utf8
+        extractPartialStringValue(key, from: Array(json.utf8))
+    }
+
+    /// Extract a partial string value for a key from potentially incomplete JSON bytes.
+    /// Handles incomplete JSON like `{"key": "partial value...` (no closing quote).
+    /// The caller can share one UTF-8 snapshot across several field reads.
+    nonisolated private func extractPartialStringValue(_ key: String, from bytes: [UInt8]) -> String? {
         // Build pattern bytes once: `"key":` (whitespace before `"` allowed).
         // We accept either `"key": "` or `"key":"` (the only forms our providers emit).
         let keyBytes = Array(key.utf8)
-        let n = utf8.count
-        let patternLen = keyBytes.count + 3 // `"` + key + `":`
-        guard n >= patternLen + 1 else { return nil }
-
-        let bytes = Array(utf8) // single contiguous copy of *the input*; cheap vs the per-call work it replaces
         let count = bytes.count
+        let patternLen = keyBytes.count + 3 // `"` + key + `":`
+        guard count >= patternLen + 1 else { return nil }
+
         var i = 0
         let limit = count - patternLen
         outer: while i <= limit {
@@ -1416,7 +1417,10 @@ extension AIChatViewModel {
     nonisolated private func decodeJSONStringContent(bytes: [UInt8], start: Int) -> String {
         let count = bytes.count
         var out = [UInt8]()
-        out.reserveCapacity(count - start)
+        // Most previews are titles, paths or URLs near the beginning of a much
+        // larger file_write payload. Reserving the entire remaining JSON tail
+        // for each short field caused large transient allocations per refresh.
+        out.reserveCapacity(min(count - start, 256))
         var i = start
         while i < count {
             let b = bytes[i]

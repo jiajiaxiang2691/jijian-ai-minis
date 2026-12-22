@@ -345,7 +345,9 @@ class ContextMeasureOutboundTest {
         assertTrue(build.indexOf("onOutbound(outbound)") in 0 until build.indexOf("applyRequestBudget(outbound, input.resolveAttachmentsRoot, input.imageLimits()"))
         assertTrue(loop.contains("dynamicMaxTokens(currentProvider, dispatchInputTokens)"))
         assertTrue(loop.contains("lastContextTokens = measureOutboundContextTokens(),"))
-        assertTrue(loop.contains("contextFixedTokens = ContextSizeMeter.estimateFixedTokens("))
+        assertTrue(loop.contains("ContextSizeMeter.estimateFixedTokens(loopSystemPrompt, fixedTools)"))
+        assertTrue("fixed prompt and tool schemas are re-measured only after the run-local key changes",
+            loop.contains("fixedTokensPrompt != loopSystemPrompt || fixedTokensTools !== fixedTools"))
 
         // Calibration on arrival, persisted under the iOS key names, seeded on load.
         assertTrue(vm.contains("calibrateContextSize(lastContextTokens)"))

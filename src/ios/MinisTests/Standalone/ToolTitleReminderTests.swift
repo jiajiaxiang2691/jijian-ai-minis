@@ -192,7 +192,7 @@ check("reload strips it from the card (both reload paths) and the list preview",
 
 check("the card, the reload path, the list preview and the sub agent title read title as a fallback",
       src("Agent/Chat/AIChatViewModel+SSEStream.swift").contains("if let desc = ToolTitleReminder.title(in: args) {")
-      && src("Agent/Chat/AIChatViewModel+SSEStream.swift").contains("?? extractPartialStringValue(\"title\", from: json)")
+      && src("Agent/Chat/AIChatViewModel+SSEStream.swift").contains("?? extractPartialStringValue(\"title\", from: bytes)")
       && persistence.contains("description: ToolTitleReminder.title(in: input),")
       && store.contains("let stored = extractStringParam(\"title\", from: tu.input)")
       && store.contains("if let title = str(\"tool_title\") ?? str(\"title\") {")
