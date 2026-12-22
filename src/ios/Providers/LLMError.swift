@@ -49,6 +49,16 @@ enum LLMError: LocalizedError {
         return false
     }
 
+    /// [T-bgfix-net] NSURLErrorTimedOut (-1001) wrapped as a network error.
+    /// In the background this must not burn the retry ladder: each attempt
+    /// holds the process awake against the CPU/time budget.
+    var isURLTimeout: Bool {
+        guard case .networkError(let underlying) = self else { return false }
+        if let urlError = underlying as? URLError { return urlError.code == .timedOut }
+        let ns = underlying as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut
+    }
+
     /// Errors that should be retried with countdown on the same provider.
     /// Includes both network errors and transient server-side errors (5xx).
     var isRetryable: Bool {
