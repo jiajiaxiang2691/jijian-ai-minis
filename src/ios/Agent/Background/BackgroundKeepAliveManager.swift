@@ -517,6 +517,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             appIsInBackground = true
             ISHKernel.shared.beginBackgroundCPUGovernor()
             logger.info("[BKA] launched in background — iSH CPU governor armed at setup")
+            // [T-bgfix-gate] Same coverage for the dispatch gate: a
+            // background relaunch never sees didEnterBackground.
+            BackgroundDispatchGate.shared.enterBackground()
         }
 
         // Observe app lifecycle
@@ -542,6 +545,11 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
                 // inside scheduleBackgroundLocationArming() once disarmed → armed.
                 self.scheduleBackgroundLocationArming()
                 self.evaluateSilentAudio(caller: "didEnterBackground")
+                // [T-bgfix-reconcile] Immediate reconciliation + dispatch
+                // gate arming, in the same tick as entering the background
+                // — not on a timer a suspended process would never run.
+                BackgroundDispatchGate.shared.enterBackground()
+                self.reconcileKeepAlive(caller: "didEnterBackground")
             }
             .store(in: &cancellables)
 
@@ -576,6 +584,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
                     // left pinned in the Dynamic Island (force-kill / crash).
                     self.cleanupLocationStateOnForeground()
                     self.evaluateSilentAudio(caller: "willEnterForeground")
+                    // [T-bgfix-gate] Foreground: release every queued
+                    // dispatch and clear any keep-alive failure freeze.
+                    BackgroundDispatchGate.shared.exitBackground()
                 }
             }
             .store(in: &cancellables)
@@ -731,6 +742,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
                     // re-acquire .playback.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         self.handleAudioInterruptionEnded()
+                        // [T-bgfix-reconcile] Event-driven recovery: verify
+                        // the restart actually took, close the loop if not.
+                        self.reconcileKeepAlive(caller: "interruptionEnded")
                     }
                 @unknown default:
                     break
@@ -746,6 +760,25 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
                 self?.handleAudioSessionPossiblyReclaimed(source: "routeChange", note: note)
+                // [T-bgfix-reconcile] Verify after the reclaim handler ran.
+                self?.reconcileKeepAlive(caller: "routeChange")
+            }
+            .store(in: &cancellables)
+
+        // [T-bgfix-reconcile] Media services reset invalidates every audio
+        // object; nothing observed it before, so a reset in the background
+        // left `silentAudioActive` lying until termination. Rebuild via
+        // the normal evaluate path, then verify.
+        NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                logger.warning("[BGFix][Reconcile] media services reset — rebuilding silent audio")
+                self.recordBKAEvent("MediaServicesReset")
+                self.silentAudioActive = false
+                self.releaseSilentEngine()
+                self.evaluateSilentAudio(caller: "mediaServicesReset")
+                self.reconcileKeepAlive(caller: "mediaServicesReset")
             }
             .store(in: &cancellables)
 
@@ -1039,6 +1072,10 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             evaluateLocationUpdates()
             evaluateBackgroundActivitySession()
             evaluateSilentAudio(caller: "reevaluate-activate")
+            // [T-bgfix-reconcile] A task starting while backgrounded
+            // (scheduled/shortcut) is exactly the 01:15/06:30 shape:
+            // verify keep-alive actually came up for it.
+            if appIsInBackground { reconcileKeepAlive(caller: "taskActivated") }
         } else if !shouldBeActive && isActive {
             logger.info("[BackgroundKeepAlive] Deactivating keep-alive")
             stopUpdateTimer()
@@ -2469,6 +2506,96 @@ extension BackgroundKeepAliveManager {
 
     var continuedTaskRunning: Bool { continuedTask != nil }
 
+    // MARK: - [T-bgfix-reconcile] Keep-alive reconciliation (修正版 A 第 2 步)
+    //
+    // Single source of truth for "should silent audio be holding us":
+    // both switches on AND work that must keep executing (or the idle
+    // grace still running). Reconciliation is event-driven — entering the
+    // background, interruption end, route change, media reset, task
+    // change, foreground return — because a suspended process runs no
+    // timers; the short verification below only ever fires inside the
+    // ~30 s grace the system grants before suspension, which is exactly
+    // the window where a failed start can still be caught and closed out.
+    var keepAliveDesired: Bool {
+        enhancedBackgroundEnabled && backgroundSpeakEnabled
+            && (isActive || idleGraceTimer != nil)
+    }
+
+    private var bgfixVerifyGeneration = 0
+
+    /// Immediate reconciliation; call on every lifecycle/audio/task event.
+    func reconcileKeepAlive(caller: String) {
+        guard appIsInBackground else { return }
+        let desired = keepAliveDesired
+        let playing = silentAudioIsPlaying
+        logger.info("[BGFix][Reconcile] caller=\(caller) desired=\(desired) playing=\(playing) isActive=\(self.isActive)")
+        guard desired else { return }
+        if playing {
+            BackgroundDispatchGate.shared.clearKeepAliveFailure()
+            return
+        }
+        // Wanted but not playing: try to start now (evaluate owns the
+        // start/stop decision), then verify inside the grace window.
+        // Retries are bounded by remaining background time, never a
+        // hard-coded count the system may not grant.
+        evaluateSilentAudio(caller: "bgfix-reconcile-\(caller)")
+        bgfixVerifyGeneration += 1
+        let generation = bgfixVerifyGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, generation == self.bgfixVerifyGeneration,
+                  self.appIsInBackground, self.keepAliveDesired else { return }
+            if self.silentAudioIsPlaying {
+                BackgroundDispatchGate.shared.clearKeepAliveFailure()
+                return
+            }
+            let remaining = UIApplication.shared.backgroundTimeRemaining
+            if remaining > 8 {
+                // One more attempt while there is provably time for it.
+                self.silentAudioActive = false
+                self.evaluateSilentAudio(caller: "bgfix-reconcile-retry")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    guard let self, generation == self.bgfixVerifyGeneration,
+                          self.appIsInBackground, self.keepAliveDesired,
+                          !self.silentAudioIsPlaying else { return }
+                    self.confirmKeepAliveFailure(caller: caller)
+                }
+            } else {
+                self.confirmKeepAliveFailure(caller: caller)
+            }
+        }
+    }
+
+    /// [T-bgfix-keepalive-fail] Desired, verified not playing, retries
+    /// exhausted: close the loop instead of dying silently — freeze new
+    /// dispatch, mark running tools unknown before suspension can take
+    /// the process, persist the paused marker, notify best-effort.
+    private func confirmKeepAliveFailure(caller: String) {
+        guard !BackgroundDispatchGate.shared.keepAliveFailed else { return }
+        logger.error("[BGFix][Reconcile] keep-alive failure confirmed (caller=\(caller)) — freezing dispatch")
+        recordBKAEvent("KeepAlive FAILED (bgfix)")
+        BackgroundDispatchGate.shared.markKeepAliveFailed()
+        ToolCallLedger.shared.markRunningUnknown(reason: "keep-alive failure")
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "bgfix.keepAliveFailedAt")
+        postKeepAliveFailureNotification()
+    }
+
+    private func postKeepAliveFailureNotification() {
+        guard backgroundNotificationsEnabled else { return }
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        let content = UNMutableNotificationContent()
+        content.title = AppLocalized("⏸ Task paused")
+        content.body = AppLocalized("Background keep-alive failed. Open Minis to continue.")
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: "bgfix-keepalive-failed", content: content, trigger: nil)
+        center.add(request) { error in
+            if let error {
+                logger.error("[BGFix] failure notification not posted: \(error.localizedDescription)")
+            }
+        }
+    }
+
     /// [T-crash-keepalive-heartbeat] What is holding the app in the background
     /// right now, for the crash heartbeat: with it, a kill after the keep-alive
     /// audio was lost is classified as that instead of "cause undetermined".
@@ -2480,6 +2607,16 @@ extension BackgroundKeepAliveManager {
             "continued": continuedTaskRunning,
             // -1 = unlimited (foreground, or a background mode is holding the app)
             "bgRemaining": remaining > 99_999 ? -1 : Int(remaining),
+            // [T-bgfix-ledger] The two switches separately (the merged
+            // `configured` cannot say which one is off), desired vs actual,
+            // and the gate state — the classifier needs all three to tell
+            // "switched off" from "designed stop" from "wanted, never ran".
+            "enhanced": enhancedBackgroundEnabled,
+            "backgroundSpeak": backgroundSpeakEnabled,
+            "desired": keepAliveDesired,
+            "gateInBackground": BackgroundDispatchGate.shared.inBackground,
+            "keepAliveFailed": BackgroundDispatchGate.shared.keepAliveFailed,
+            "sampleSource": "prior_run_heartbeat",
         ]
         if let at = lastAudioInterruptionAt {
             d["audioInterruption"] = lastAudioInterruption
@@ -2990,3 +3127,302 @@ struct ContinuedCardRotator {
     }
 }
 // END ContinuedCardStatus
+
+// MARK: - [T-bgfix-ledger] Unfinished-work ledger (修正版 A 第 0 步)
+//
+// The 2026-12-22 termination review showed `Active sessions` alone cannot
+// prove a background death was idle: the counter is app-maintained and says
+// nothing about streams, browser actions, queued delegations or scheduled
+// work. This snapshot is what the heartbeat records and the classifier
+// reads. `workDemand` counts only work that must keep executing now;
+// paused/queued/future work is recorded separately and never creates a
+// keep-alive demand by itself (a permanently non-empty ledger must not
+// keep the app awake forever).
+struct BackgroundWorkLedger {
+    var activeSessions = 0
+    var busySessions = 0
+    var scheduledSessions = 0
+    var delegatingSessions = 0
+    var runningJobs = 0
+    var pendingJobs = 0
+    var queuedDelegations = 0
+    var scheduledJobsArmed = 0
+    var inflightStreams = 0
+    var browserTabs = 0
+    var runningShells = 0
+    var unknownTools = 0
+
+    /// Work that needs the process alive right now.
+    var workDemand: Int {
+        activeSessions + runningJobs + inflightStreams + runningShells
+    }
+    /// Work that exists but does not need background execution this second.
+    var recoverableWork: Int {
+        queuedDelegations + pendingJobs + scheduledJobsArmed + unknownTools
+    }
+
+    var heartbeatDict: [String: Any] {
+        [
+            "activeSessions": activeSessions,
+            "busySessions": busySessions,
+            "scheduledSessions": scheduledSessions,
+            "delegatingSessions": delegatingSessions,
+            "runningJobs": runningJobs,
+            "pendingJobs": pendingJobs,
+            "queuedDelegations": queuedDelegations,
+            "scheduledJobsArmed": scheduledJobsArmed,
+            "inflightStreams": inflightStreams,
+            "browserTabs": browserTabs,
+            "runningShells": runningShells,
+            "unknownTools": unknownTools,
+            "workDemand": workDemand,
+            "recoverableWork": recoverableWork,
+        ]
+    }
+
+    @MainActor
+    static func collect() -> BackgroundWorkLedger {
+        let tracker = SessionActivityTracker.shared
+        let registry = AgentJobRegistry.shared
+        var ledger = BackgroundWorkLedger()
+        ledger.activeSessions = tracker.activeSessions.count
+        ledger.busySessions = tracker.busySessions.count
+        ledger.scheduledSessions = tracker.scheduledSessions.count
+        ledger.delegatingSessions = tracker.delegatingSessions.count
+        ledger.runningJobs = registry.jobs.values.filter { $0.state == .running }.count
+        ledger.pendingJobs = registry.jobs.values.filter { $0.state == .pending }.count
+        ledger.queuedDelegations = registry.queuedDelegations.count
+        ledger.scheduledJobsArmed = registry.jobs.values.filter { $0.nextFireAt != nil && $0.isEnabled }.count
+        ledger.inflightStreams = StreamTraceRegistry.shared.inflightCount
+        ledger.browserTabs = BrowserTabPoolRegistry.shared.totalLiveTabs()
+        ledger.runningShells = ShellCommandRingBuffer.syncSnapshot
+            .filter { $0.exitCode == nil && $0.exitedAt == nil }.count
+        ledger.unknownTools = ToolCallLedger.shared.unknownCount
+        return ledger
+    }
+}
+
+// MARK: - [T-bgfix-gate] Background dispatch gate (修正版 A 第 2/3 步)
+//
+// One place that answers "may new work start while backgrounded". The
+// foreground is never gated. In the background:
+//   - exactly one parent conversation (plus its running sub agents) keeps
+//     dispatching; every other session's next tool waits in line and
+//     resumes on foreground return (bounded drain: waiting costs ~0 CPU,
+//     which is the point — 2026-12-22 15:03 died at 94.7/48 CPU-s with
+//     6 agents + 2 shells running at foreground concurrency);
+//   - governor YELLOW stops new shell/browser/sub-agent dispatch, RED
+//     (or thermal serious/critical) stops all new dispatch — the governor
+//     already measures the whole process, this wires its zone to the
+//     Swift-side load it previously could not brake;
+//   - a confirmed keep-alive failure freezes all new dispatch.
+// Waiting, not a synthetic tool result: a fake "paused" result would be
+// fed back to the model and could loop or be mistaken for real output.
+@MainActor
+final class BackgroundDispatchGate {
+    static let shared = BackgroundDispatchGate()
+
+    enum Kind { case tool, shell, browser, subAgent }
+
+    private(set) var inBackground = false
+    private(set) var keepAliveFailed = false
+    private var retainedParentId: String?
+    private var backgroundEnteredAt: Date?
+
+    /// [T-bgfix-drain] How long non-retained work may sit in the drain
+    /// before it is marked paused in the tool ledger. It keeps waiting
+    /// either way; the mark is what makes the pause visible/recoverable.
+    static let drainDeadline: TimeInterval = 20
+
+    func enterBackground() {
+        inBackground = true
+        backgroundEnteredAt = Date()
+        let tracker = SessionActivityTracker.shared
+        let parents = tracker.activeSessions.subtracting(tracker.subAgentSessions)
+        retainedParentId = parents.sorted().first
+        logger.info("[BGFix][Gate] enterBackground retained=\(self.retainedParentId?.prefix(8) ?? "none") parents=\(parents.count)")
+    }
+
+    func exitBackground() {
+        inBackground = false
+        backgroundEnteredAt = nil
+        if keepAliveFailed {
+            // [T-bgfix-keepalive-fail] Foreground补提示: the failure was
+            // already notified (best effort) when it happened; clearing
+            // here releases every waiter, which is the visible recovery.
+            logger.warning("[BGFix][Gate] foreground return after keep-alive failure — dispatch unfrozen")
+        }
+        keepAliveFailed = false
+        retainedParentId = nil
+    }
+
+    func markKeepAliveFailed() {
+        guard !keepAliveFailed else { return }
+        keepAliveFailed = true
+        logger.error("[BGFix][Gate] keep-alive failure confirmed — new dispatch frozen")
+    }
+
+    func clearKeepAliveFailure() { keepAliveFailed = false }
+
+    /// Governor zone as the gate sees it: thermal serious/critical is RED
+    /// even if the CPU window has not caught up yet.
+    private var effectiveZone: String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .serious, .critical: return "RED"
+        default: break
+        }
+        let status = ISHKernel.shared.backgroundCPUGovernorStatus()
+        guard (status["running"] as? Bool) == true else { return "GREEN" }
+        return (status["zone"] as? String) ?? "GREEN"
+    }
+
+    private func isRetained(sessionId: String?) -> Bool {
+        guard let retainedParentId else { return true }
+        guard let sessionId else { return false }
+        if sessionId == retainedParentId { return true }
+        // The retained parent's own running sub agents keep working —
+        // freezing them would deadlock the parent waiting on their result.
+        return AgentJobRegistry.shared.jobs.values.contains {
+            $0.target.parentSessionId == retainedParentId && $0.runSessionId == sessionId
+        }
+    }
+
+    func allowsDispatch(kind: Kind, sessionId: String?) -> Bool {
+        guard inBackground else { return true }
+        if keepAliveFailed { return false }
+        let zone = effectiveZone
+        if zone == "RED" { return false }
+        if zone == "YELLOW", kind != .tool { return false }
+        return isRetained(sessionId: sessionId)
+    }
+
+    /// Wait until dispatch is allowed (foreground return, zone recovery,
+    /// or keep-alive recovery). Returns false only on task cancellation.
+    /// Foreground callers return immediately — chat is never slowed.
+    func waitForDispatchPermit(kind: Kind, sessionId: String?, toolName: String) async -> Bool {
+        guard inBackground, !allowsDispatch(kind: kind, sessionId: sessionId) else { return true }
+        logger.info("[BGFix][Gate] \(toolName) waiting session=\(sessionId?.prefix(8) ?? "none") zone=\(self.effectiveZone) failed=\(self.keepAliveFailed)")
+        let waitStart = Date()
+        var markedPaused = false
+        while inBackground, !allowsDispatch(kind: kind, sessionId: sessionId) {
+            if Task.isCancelled { return false }
+            if !markedPaused, Date().timeIntervalSince(waitStart) > Self.drainDeadline {
+                markedPaused = true
+                logger.info("[BGFix][Gate] \(toolName) drain deadline passed — marked paused, still queued")
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        return !Task.isCancelled
+    }
+}
+
+// MARK: - [T-bgfix-tool-ledger] Tool-call state machine (修正版 A 第 4 步)
+//
+// queued → dispatched → running → output_committed → completed, with
+// cancelled/unknown off running. Persisted before dispatch and on every
+// transition, so a background kill mid-tool leaves a record: on the next
+// launch a tool still in dispatched/running is `unknown` — its side
+// effects (shell, file write, external API) may or may not have happened,
+// and recovery must confirm instead of blindly replaying it.
+final class ToolCallLedger: @unchecked Sendable {
+    static let shared = ToolCallLedger()
+
+    enum State: String, Codable {
+        case queued, dispatched, running, outputCommitted = "output_committed"
+        case completed, cancelled, unknown
+    }
+
+    struct Entry: Codable {
+        var toolId: String
+        var toolName: String
+        var sessionId: String?
+        var state: State
+        var idempotencyKey: String
+        var updatedAt: Double
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private var loaded = false
+
+    private var fileURL: URL {
+        AppDirectories.applicationSupport.appendingPathComponent("tool_call_ledger.json")
+    }
+
+    private func loadIfNeededLocked() {
+        guard !loaded else { return }
+        loaded = true
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else { return }
+        entries = decoded
+        // Anything left mid-flight by a previous process is unknown now.
+        var changed = false
+        for (id, entry) in entries where entry.state == .dispatched || entry.state == .running {
+            entries[id]?.state = .unknown
+            changed = true
+        }
+        if changed { persistLocked() }
+    }
+
+    private func persistLocked() {
+        // Keep the file small: terminal entries older than a day go away.
+        let cutoff = Date().timeIntervalSince1970 - 86_400
+        entries = entries.filter { entry in
+            !(entry.value.state == .completed || entry.value.state == .cancelled)
+                || entry.value.updatedAt > cutoff
+        }
+        if let data = try? JSONEncoder().encode(entries) {
+            try? FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    func transition(toolId: String, toolName: String, sessionId: String?, to state: State) {
+        lock.withLock {
+            loadIfNeededLocked()
+            var entry = entries[toolId] ?? Entry(
+                toolId: toolId, toolName: toolName, sessionId: sessionId,
+                state: state, idempotencyKey: toolId, updatedAt: 0)
+            entry.state = state
+            entry.updatedAt = Date().timeIntervalSince1970
+            entries[toolId] = entry
+            persistLocked()
+        }
+    }
+
+    /// True when a previous process left this tool mid-flight. Callers
+    /// must not replay it as if it never ran.
+    func wasUnknown(toolId: String) -> Bool {
+        lock.withLock {
+            loadIfNeededLocked()
+            return entries[toolId]?.state == .unknown
+        }
+    }
+
+    var unknownCount: Int {
+        lock.withLock {
+            loadIfNeededLocked()
+            return entries.values.filter { $0.state == .unknown }.count
+        }
+    }
+
+    /// [T-bgfix-keepalive-fail] Keep-alive is gone: everything still
+    /// running is unknown from here — record that BEFORE the process can
+    /// be suspended/killed, not after.
+    func markRunningUnknown(reason: String) {
+        lock.withLock {
+            loadIfNeededLocked()
+            var changed = false
+            for (id, entry) in entries where entry.state == .dispatched || entry.state == .running {
+                entries[id]?.state = .unknown
+                entries[id]?.updatedAt = Date().timeIntervalSince1970
+                changed = true
+            }
+            if changed {
+                persistLocked()
+                logger.warning("[BGFix][ToolLedger] running tools marked unknown (\(reason))")
+            }
+        }
+    }
+}
