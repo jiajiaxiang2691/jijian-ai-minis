@@ -324,6 +324,10 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     /// cleanup can fire at most once. See `beginIdleGraceIfNeeded` for the full
     /// list of paths that clear it.
     private var idleGraceTimer: DispatchSourceTimer?
+    /// [T-bgfix-reconcile] Generation counter invalidating stale
+    /// verification callbacks. Declared here, not in the extension that
+    /// uses it — extensions cannot hold stored properties.
+    private var bgfixVerifyGeneration = 0
     /// When the current idle grace was armed, for log/diagnostic elapsed times.
     private var idleGraceStartedAt: Date?
     /// How long keep-alive survives after going idle. Distinct from — and much
@@ -2520,8 +2524,6 @@ extension BackgroundKeepAliveManager {
         enhancedBackgroundEnabled && backgroundSpeakEnabled
             && (isActive || idleGraceTimer != nil)
     }
-
-    private var bgfixVerifyGeneration = 0
 
     /// Immediate reconciliation; call on every lifecycle/audio/task event.
     func reconcileKeepAlive(caller: String) {
