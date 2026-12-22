@@ -635,6 +635,9 @@ final class StreamTraceRegistry: @unchecked Sendable {
     private var appState = "?"
     private var observing = false
 
+    /// [T-bgfix-ledger] Streams in flight right now, for the work ledger.
+    var inflightCount: Int { lock.withLock { inflight.count } }
+
     func park(_ trace: StreamTraceRecorder, owner: ObjectIdentifier) {
         let replaced = lock.withLock { parked.updateValue(trace, forKey: owner) }
         // A trace parked and never claimed (its request went another way).
