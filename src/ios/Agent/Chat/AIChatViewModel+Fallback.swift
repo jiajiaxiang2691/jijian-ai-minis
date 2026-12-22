@@ -165,6 +165,15 @@ extension AIChatViewModel {
                 StreamTraceRegistry.shared.noteUserStop(fallback: "suppressed", at: "retry")
                 throw CancellationError()
             } catch let error as LLMError where error.isRetryable {
+                // [T-bgfix-net] url-1001 in the background: no retry ladder.
+                // The turn ends paused/recoverable instead of holding the
+                // process against its background budget attempt after
+                // attempt; foreground keeps the full ladder.
+                if error.isURLTimeout, BackgroundDispatchGate.shared.inBackground {
+                    logger.info("🔀ROUTE url-1001 in background: no auto-retry")
+                    self.autoRetryAttempt = 0
+                    throw error
+                }
                 lastError = error
                 continue
             } catch {
