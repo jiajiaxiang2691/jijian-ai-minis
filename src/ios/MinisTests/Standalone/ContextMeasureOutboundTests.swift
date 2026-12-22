@@ -453,8 +453,11 @@ do {
     check("…and the served model is stamped with the pair", vm.contains("turnUsage.calibrationModelId = servedModelId"))
     check("…and the pair is stamped for persistence",
           vm.contains("turnUsage.estimatedRequestTokens = lastDispatchEstimate"))
-    check("the fixed share is measured every iteration",
-          vm.contains("contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)"))
+    check("the fixed share is cached across stable tool rounds and invalidated on prompt/tool changes",
+          vm.contains("var fixedContextTokensDirty = true")
+          && vm.contains("if fixedContextTokensDirty {")
+          && vm.contains("fixedContextTokensDirty = false")
+          && vm.components(separatedBy: "fixedContextTokensDirty = true").count - 1 >= 4)
 
     // Every size consumer in the loop reads the same number.
     check("offload is judged on the measurement",
