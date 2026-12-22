@@ -80,9 +80,9 @@ print("[3] crash classification from the heartbeat")
 let last: [String: Any] = ["configured": true, "audioPlaying": false, "continued": false, "bgRemaining": 2,
                            "audioInterruption": "began", "audioInterruptionAgoS": 42]
 CHECK("the 10-09 heartbeat is named",
-      C.keepAliveLost(last) == "Background time ran out (likely) — keep-alive audio was not playing (interrupted 42 s earlier, e.g. by a call, and not restored); 2 s of background time left at the last heartbeat")
-CHECK("no keep-alive configured", C.keepAliveLost(["configured": false, "audioPlaying": false, "continued": false, "bgRemaining": 7])
-      == "Background time ran out (likely) — no keep-alive was active; 7 s of background time left at the last heartbeat")
+      C.keepAliveLost(last, workDemand: 1, ledgerPresent: true) == "Background time ran out (likely) — keep-alive audio was not playing (interrupted 42 s earlier, e.g. by a call, and not restored); workDemand=1; 2 s of background time left at the last heartbeat")
+CHECK("no keep-alive configured", C.keepAliveLost(["configured": false, "audioPlaying": false, "continued": false, "bgRemaining": 7], workDemand: 2, ledgerPresent: true)
+      == "Background time ran out (likely) — no keep-alive was active; workDemand=2; 7 s of background time left at the last heartbeat")
 CHECK("unlimited background time is not this kill", C.keepAliveLost(["configured": true, "audioPlaying": false, "continued": false, "bgRemaining": -1]) == nil)
 CHECK("audio playing, or a continued task, is not this kill",
       C.keepAliveLost(["configured": true, "audioPlaying": true, "continued": false, "bgRemaining": 3]) == nil
@@ -90,8 +90,15 @@ CHECK("audio playing, or a continued task, is not this kill",
 CHECK("plenty of time left is not this kill; an old heartbeat without the field neither",
       C.keepAliveLost(["configured": true, "audioPlaying": false, "continued": false, "bgRemaining": 28]) == nil && C.keepAliveLost(nil) == nil)
 CHECK("an interruption that ended is not blamed",
-      C.keepAliveLost(["configured": true, "audioPlaying": false, "continued": false, "bgRemaining": 3, "audioInterruption": "ended", "audioInterruptionAgoS": 9])
-      == "Background time ran out (likely) — keep-alive audio was not playing; 3 s of background time left at the last heartbeat")
+      C.keepAliveLost(["configured": true, "audioPlaying": false, "continued": false, "bgRemaining": 3, "audioInterruption": "ended", "audioInterruptionAgoS": 9], workDemand: 1, ledgerPresent: true)
+      == "Background time ran out (likely) — keep-alive audio was not playing; workDemand=1; 3 s of background time left at the last heartbeat")
+CHECK("[T-bgfix-ledger] idle death is not a keep-alive failure",
+      C.keepAliveLost(last, workDemand: 0, ledgerPresent: true) == nil)
+CHECK("[T-bgfix-ledger] no ledger: demand unprovable, not blamed",
+      C.keepAliveLost(last) == nil)
+CHECK("[T-bgfix-ledger] Background Speak off is its own class",
+      C.keepAliveLost(["configured": false, "backgroundSpeak": false, "audioPlaying": false, "continued": false, "bgRemaining": 4], workDemand: 1, ledgerPresent: true)
+      == "Background work lost — Background Speak off in Settings; workDemand=1; 4 s of background time left at the last heartbeat")
 CHECK("heartbeat line", C.heartbeatLine(last) == "audio=not playing, continued task=no, background time=2 s, last audio interruption began 42 s ago")
 CHECK("heartbeat line, healthy", C.heartbeatLine(["configured": true, "audioPlaying": true, "continued": false, "bgRemaining": -1]) == "audio=playing, continued task=no, background time=unlimited")
 
@@ -156,12 +163,12 @@ check("the heartbeat records the keep-alive state and the report uses it",
       // [T-crash-jetsam-not-tight] The branch moved into CrashTypeClassifier,
       // fed from the same heartbeat field.
       && reporter.contains("classifierInput.keepAlive = heartbeat?[\"keepAlive\"] as? [String: Any]")
-      && reporter.contains("BackgroundKillClassifier.keepAliveLost(i.keepAlive)")
+      && reporter.contains("BackgroundKillClassifier.keepAliveLost(")
       && reporter.contains("BackgroundKillClassifier.heartbeatLine(hb[\"keepAlive\"] as? [String: Any])"))
 // CPU-limit kills keep their precedence over the new class.
 let cpuAt = reporter.range(of: "Background CPU limit kill (possible)")?.lowerBound ?? reporter.endIndex
 // Both now live in CrashTypeClassifier.classify (CrashMemoryVerdictTests runs the order too).
-let lostAt = reporter.range(of: "BackgroundKillClassifier.keepAliveLost(i.keepAlive)")?.lowerBound ?? reporter.startIndex
+let lostAt = reporter.range(of: "BackgroundKillClassifier.keepAliveLost(")?.lowerBound ?? reporter.startIndex
 check("CPU-limit classification still comes first", cpuAt < lostAt)
 
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
