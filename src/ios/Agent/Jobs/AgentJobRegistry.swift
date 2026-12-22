@@ -757,7 +757,14 @@ final class AgentJobRegistry: ObservableObject {
     }
 
     func canStartChildJob(parent parentSessionId: String, excludingReservation key: String? = nil) -> Bool {
-        freeChildSlots(parent: parentSessionId, excludingReservation: key) > 0
+        // [T-bgfix-gate] No new sub agents in the background beyond the
+        // retained parent (and none at all on governor RED / keep-alive
+        // failure). Queued delegations stay queued and drain on
+        // foreground return via the existing activity safety net.
+        guard BackgroundDispatchGate.shared.allowsDispatch(kind: .subAgent, sessionId: parentSessionId) else {
+            return false
+        }
+        return freeChildSlots(parent: parentSessionId, excludingReservation: key) > 0
     }
     // END PerParentAdmission
 

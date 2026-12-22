@@ -721,6 +721,11 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
         classifierInput.activeSessionCount = activeSessionCount
         classifierInput.bgSilentAudioLeg = bgSilentAudioLeg
         classifierInput.bgTaskGrants = bgTaskGrants
+        // [T-bgfix-ledger] Work demand from the dead run's last heartbeat.
+        if let ledger = heartbeat?["workLedger"] as? [String: Any] {
+            classifierInput.ledgerPresent = true
+            classifierInput.workDemand = ledger["workDemand"] as? Int
+        }
         if let hbAt = heartbeat?["at"] as? Double,
            let pid = markerInfo?["pid"] as? Int,
            let crumbs = CrashBreadcrumbs.previousRunFile(forPid: Int32(pid)),
@@ -737,6 +742,18 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
         let signalType = CrashReportDedup.signalType(context: signalContext, crashStack: recordedStack, phase: lastPhase)
         let markerPid = markerInfo?["pid"] as? Int
         let crumbsPath = markerPid.flatMap { CrashBreadcrumbs.previousRunFile(forPid: Int32($0)) }
+
+        // [T-bgfix-ledger] Normal idle reclaim is not a crash: no
+        // user-visible crash-*.log, but the evidence is kept in a capped
+        // termination ledger so a misclassification stays auditable.
+        if signalType == nil,
+           crashType.hasPrefix("Background Termination (idle app reclaimed") {
+            writeTerminationLedgerEntry(
+                classification: "idle_reclaim_likely",
+                reason: crashType, heartbeat: heartbeat, markerPid: markerPid)
+            logger.info("Previous run idle-reclaimed in background — termination ledger only, no crash report")
+            return false
+        }
 
         logger.warning("Stale launch marker found — previous exit was abnormal: phase=\(lastPhase)")
 
@@ -782,6 +799,36 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
             Self.indexReport(.init(pid: Int32(markerPid), crashAt: crashAt, file: reportFile))
         }
         return true
+    }
+
+    /// [T-bgfix-ledger] Capped JSON-lines record of normal terminations.
+    /// Separate from crash-*.log so the crash list stays signal-only,
+    /// kept at all so idle classification remains auditable.
+    private func writeTerminationLedgerEntry(classification: String, reason: String,
+                                             heartbeat: [String: Any]?, markerPid: Int?) {
+        var entry: [String: Any] = [
+            "at": Date().timeIntervalSince1970,
+            "classification": classification,
+            "reason": [reason],
+            "confidence": "likely",
+            "sampleSource": "prior_run_heartbeat",
+        ]
+        if let markerPid { entry["pid"] = markerPid }
+        if let heartbeat {
+            if let ledger = heartbeat["workLedger"] { entry["workLedger"] = ledger }
+            if let keepAlive = heartbeat["keepAlive"] { entry["keepAlive"] = keepAlive }
+            if let at = heartbeat["at"] { entry["heartbeatAt"] = at }
+            if let runId = heartbeat["runId"] { entry["runId"] = runId }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: entry),
+              let line = String(data: data, encoding: .utf8) else { return }
+        let url = crashReportsDir.appendingPathComponent("termination-ledger.jsonl")
+        try? FileManager.default.createDirectory(at: crashReportsDir, withIntermediateDirectories: true)
+        var lines = ((try? String(contentsOf: url, encoding: .utf8)) ?? "")
+            .split(separator: "\n").map(String.init)
+        lines.append(line)
+        if lines.count > 50 { lines.removeFirst(lines.count - 50) }
+        try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
     // MARK: - [FEAT-261107-06] One report per crash
@@ -1379,7 +1426,7 @@ extension CrashReporter {
             }
             return d
         }
-        let mainState: [String: Any] = [
+        var mainState: [String: Any] = [
             "appState": appState,
             "sessions": sessions,
             "busyCount": tracker.resolvedBusySessionIds.count,
@@ -1387,6 +1434,11 @@ extension CrashReporter {
             // [T-crash-keepalive-heartbeat]
             "keepAlive": KeepAlive.keepAliveHeartbeat,
         ]
+        #if os(iOS)
+        // [T-bgfix-ledger] Unfinished-work ledger: what actually needed
+        // the process alive at this beat, beyond the session counter.
+        mainState["workLedger"] = BackgroundWorkLedger.collect().heartbeatDict
+        #endif
         heartbeatQueue.async { [self] in
             writeHeartbeat(reason: reason, mainState: mainState, at: now)
         }
@@ -1546,19 +1598,35 @@ enum BackgroundKillClassifier {
 
     /// The crash type when the app ran out of background time with nothing
     /// holding it, or nil when the heartbeat does not show that.
-    static func keepAliveLost(_ keepAlive: [String: Any]?) -> String? {
+    /// [T-bgfix-ledger] Gated on actual work demand: with no work in the
+    /// ledger this is the designed idle stop, not a keep-alive failure,
+    /// and nil lets the classifier file it as idle reclaim. Without a
+    /// ledger (old heartbeat) demand is unprovable either way — nil, and
+    /// the classifier's unknown branch handles it.
+    static func keepAliveLost(_ keepAlive: [String: Any]?,
+                              workDemand: Int? = nil,
+                              ledgerPresent: Bool = false) -> String? {
         guard let k = keepAlive,
               let remaining = k["bgRemaining"] as? Int, remaining >= 0, remaining <= lowBackgroundTime,
               k["continued"] as? Bool != true, k["audioPlaying"] as? Bool != true else { return nil }
+        guard ledgerPresent, let workDemand, workDemand > 0 else { return nil }
         let left = "\(remaining) s of background time left at the last heartbeat"
+        // [T-bgfix-ledger] Work needed the background but Background Speak
+        // was off: its own class, never silently normal.
+        if k["backgroundSpeak"] as? Bool == false {
+            return "Background work lost — Background Speak off in Settings; workDemand=\(workDemand); \(left)"
+        }
         guard k["configured"] as? Bool == true else {
-            return "Background time ran out (likely) — no keep-alive was active; \(left)"
+            return "Background time ran out (likely) — no keep-alive was active; workDemand=\(workDemand); \(left)"
         }
         var why = "keep-alive audio was not playing"
         if k["audioInterruption"] as? String == "began", let ago = k["audioInterruptionAgoS"] as? Int {
             why += " (interrupted \(ago) s earlier, e.g. by a call, and not restored)"
         }
-        return "Background time ran out (likely) — \(why); \(left)"
+        if k["keepAliveFailed"] as? Bool == true {
+            why += " (failure was confirmed and dispatch frozen before termination)"
+        }
+        return "Background time ran out (likely) — \(why); workDemand=\(workDemand); \(left)"
     }
 
     /// One line for the "Last Heartbeat" section of a report.
@@ -1674,6 +1742,11 @@ enum CrashTypeClassifier {
         /// timer) to its last "res" sample (a utility-queue timer). Large
         /// means the main thread stopped while the process lived on.
         var mainSilentS: Int?
+        /// [T-bgfix-ledger] Work that needed the process alive at the last
+        /// heartbeat, from the work ledger. nil = heartbeat predates the
+        /// ledger (old build) — classification must say unknown, not idle.
+        var workDemand: Int?
+        var ledgerPresent = false
 
         init(phase: String) { self.phase = phase }
 
@@ -1749,9 +1822,14 @@ enum CrashTypeClassifier {
         if let cpu = i.heartbeatCPU, cpu >= 80 {
             return "Background CPU limit kill (possible) — CPU \(cpu)% at the last heartbeat"
         }
-        if let lost = BackgroundKillClassifier.keepAliveLost(i.keepAlive) {
+        if let lost = BackgroundKillClassifier.keepAliveLost(
+            i.keepAlive, workDemand: i.workDemand, ledgerPresent: i.ledgerPresent) {
             // [T-crash-keepalive-heartbeat] Background time was running out
             // at the last heartbeat and nothing was holding the app.
+            // [T-bgfix-ledger] Only when work actually demanded the
+            // process: idle deaths fall through to idle-reclaim below
+            // instead of being misfiled as keep-alive failures (12 of the
+            // 2026-12-22 reports).
             return lost
         }
         if let rem = i.bgTaskRemaining, rem > 0 && rem < 5 {
@@ -1764,7 +1842,7 @@ enum CrashTypeClassifier {
         let footprint = i.memoryMB ?? i.hbFootprintMB
         let undetermined = "Background termination — footprint \(footprint.map(String.init) ?? "?") MB, \(i.notTightDetail), "
             + "cause undetermined (could be a user swipe, a system kill, or a watchdog)"
-        if i.runningShell || (i.activeSessionCount ?? 0) > 0 {
+        if i.runningShell || (i.activeSessionCount ?? 0) > 0 || (i.workDemand ?? 0) > 0 {
             // [T-ios-bgkeepalive-diag] Report the observable facts only —
             // work in flight and the keep-alive legs recorded — WITHOUT
             // asserting a cause. `shell=running` is only as trustworthy as the
@@ -1784,6 +1862,12 @@ enum CrashTypeClassifier {
             // Big but not tight: no longer called Jetsam, and not "normal"
             // either - an idle app this size is not the usual reclaim.
             return undetermined
+        }
+        // [T-bgfix-ledger] No ledger in the heartbeat (old build) and no
+        // other work evidence: the session counter alone cannot prove
+        // idle, so say unknown rather than normal.
+        if !i.ledgerPresent {
+            return undetermined + "; classification=unknown (no work ledger in heartbeat)"
         }
         // Idle + memory fine: the ordinary way iOS reclaims a suspended app.
         return "Background Termination (idle app reclaimed — normal)"

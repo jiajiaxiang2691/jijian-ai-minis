@@ -253,6 +253,70 @@ extension AIChatViewModel {
             )
         }
 
+        // [T-bgfix-tool-ledger] A previous process left this exact tool
+        // mid-flight: its side effects are unknown. Never replay it as if
+        // it never ran — report unknown and let the model confirm first.
+        if ToolCallLedger.shared.wasUnknown(toolId: tu.id) {
+            let text = "[system] This \(tu.name) call was interrupted by the app being terminated in the background. Whether it completed is unknown — verify the result before retrying; do not assume it did not run."
+            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                messages[msgIdx].blocks[blockIdx].toolStatus = .cancelled
+                messages[msgIdx].blocks[blockIdx].content = text
+            }
+            let snap = ToolSnapshot(type: .text, text: text, mediaRef: nil, duration: nil)
+            let item = ToolSnapshotItem(
+                id: tu.id, toolName: tu.name, snapshot: snap,
+                mediaResolver: await ChatStore.shared.mediaFileURLResolver()
+            )
+            return ToolExecOutcome(
+                toolId: tu.id, toolName: tu.name,
+                resultPart: .toolResult(id: tu.id, name: tu.name, content: text, isError: true),
+                snapshotEntry: (toolName: tu.name, snapshot: snap),
+                snapshotItem: item,
+                cancelled: true
+            )
+        }
+
+        // [T-bgfix-gate] Background dispatch gate + tool state machine.
+        // Persist `dispatched` BEFORE waiting/executing, wait for the
+        // background permit (foreground returns immediately), then run.
+        // The defer closes the state on every exit path below.
+        ToolCallLedger.shared.transition(
+            toolId: tu.id, toolName: tu.name, sessionId: sessionId, to: .dispatched)
+        let bgfixKind: BackgroundDispatchGate.Kind =
+            tu.name == "shell_execute" ? .shell
+            : tu.name == "browser_use" ? .browser
+            : tu.name == "delegate_task" ? .subAgent : .tool
+        let bgfixPermitted = await BackgroundDispatchGate.shared.waitForDispatchPermit(
+            kind: bgfixKind, sessionId: sessionId, toolName: tu.name)
+        if !bgfixPermitted {
+            ToolCallLedger.shared.transition(
+                toolId: tu.id, toolName: tu.name, sessionId: sessionId, to: .cancelled)
+            let cancelContent = toolCancelReminder
+            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                messages[msgIdx].blocks[blockIdx].toolStatus = .cancelled
+                messages[msgIdx].blocks[blockIdx].content = cancelContent
+            }
+            let cancelSnap = ToolSnapshot(type: .text, text: cancelContent, mediaRef: nil, duration: nil)
+            let item = ToolSnapshotItem(
+                id: tu.id, toolName: tu.name, snapshot: cancelSnap,
+                mediaResolver: await ChatStore.shared.mediaFileURLResolver()
+            )
+            return ToolExecOutcome(
+                toolId: tu.id, toolName: tu.name,
+                resultPart: .toolResult(id: tu.id, name: tu.name, content: cancelContent, isError: true),
+                snapshotEntry: (toolName: tu.name, snapshot: cancelSnap),
+                snapshotItem: item,
+                cancelled: true
+            )
+        }
+        ToolCallLedger.shared.transition(
+            toolId: tu.id, toolName: tu.name, sessionId: sessionId, to: .running)
+        defer {
+            ToolCallLedger.shared.transition(
+                toolId: tu.id, toolName: tu.name, sessionId: sessionId,
+                to: Task.isCancelled ? .cancelled : .completed)
+        }
+
         var toolOutput: String = ""
         var toolSuccess: Bool = false
         var toolImageData: Data?
