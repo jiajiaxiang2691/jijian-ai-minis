@@ -29,14 +29,14 @@ import android.content.Context
  * and not in backups - as on iOS.
  */
 object ResponseIdleTimeoutSetting {
-    const val DEFAULT_SECONDS = 120
+    const val DEFAULT_SECONDS = 600
     const val MIN_SECONDS = 30
     /** No "never": a stream that really died would hold the turn, a session slot and the keep-alive forever. */
     const val MAX_SECONDS = 3600
     val PRESETS = listOf(120, 300, 600, 1800, 3600)
 
     /** The transport's own read timeout, which the setting only ever raises. */
-    const val SOCKET_READ_DEFAULT_SECONDS = 600
+    const val SOCKET_READ_DEFAULT_SECONDS = 1800
 
     private const val PREFS = "provider_response_idle_timeout"
 
@@ -62,7 +62,7 @@ object ResponseIdleTimeoutSetting {
      * [FIX-261029-08] The longest the first byte of an answer is waited for,
      * however large the request (an idle timeout set above it still wins).
      */
-    const val FIRST_ANSWER_CAP_SECONDS = 600
+    const val FIRST_ANSWER_CAP_SECONDS = 1800
 
     /**
      * [FIX-261029-08] How long to wait for the FIRST byte of an answer to a
@@ -78,7 +78,7 @@ object ResponseIdleTimeoutSetting {
         return maxOf(idleSeconds, minOf(read, FIRST_ANSWER_CAP_SECONDS))
     }
 
-    /** Socket read timeout a streaming request needs; null = leave the client's 600 s. */
+    /** Socket read timeout a streaming request needs; null = leave the client's 1800 s. */
     fun readTimeoutSeconds(idleSeconds: Int): Int? =
         if (idleSeconds > SOCKET_READ_DEFAULT_SECONDS) idleSeconds + 30 else null
 }

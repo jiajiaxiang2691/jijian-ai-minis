@@ -27,12 +27,12 @@ interface LLMProvider {
         model.maxOutputTokens ?: defaultMaxOutputTokens
 
     /**
-     * Provider-level fallback when model.maxOutputTokens is unknown. 16K is the
-     * iOS default for Gemini and Antigravity; OpenAIProvider (16K Chat
-     * Completions / 32K Responses) and AnthropicProvider (64K) override it,
-     * as their iOS counterparts do. [T-android-max-tokens-default]
+     * Provider-level fallback when model.maxOutputTokens is unknown: 128K on
+     * every provider, both platforms. A provider that rejects an over-large
+     * max_tokens gets the automatic step-down retry (MaxTokensDowngrade), so
+     * asking big is safe. [T-android-max-tokens-default]
      */
-    val defaultMaxOutputTokens: Int get() = 16_384
+    val defaultMaxOutputTokens: Int get() = 128_000
 
     /**
      * [T-android-tool-splits-reply-fix] True when the streamed assistant text
