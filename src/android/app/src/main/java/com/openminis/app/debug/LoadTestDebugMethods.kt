@@ -14,8 +14,8 @@ import java.util.concurrent.atomic.AtomicIntegerArray
  * [T-loadtest-limits] DEV_TOOLS-only support for on-device load tests:
  *
  * - `debug.limits.get` / `debug.limits.set`: read or override, in memory, the
- *   concurrency caps admission uses - agent loop sessions (default 6), sub
- *   agent jobs PER PARENT conversation (3; [T-new-limits], the key is still
+ *   concurrency caps admission uses - agent loop sessions (default 12), sub
+ *   agent jobs PER PARENT conversation (8; [T-new-limits], the key is still
  *   `childJobs`, `childJobsPerParent` is accepted as an alias) and the shell
  *   process budget (16). Absent = unchanged,
  *   null / "default" = back to the default. A process restart always resets
