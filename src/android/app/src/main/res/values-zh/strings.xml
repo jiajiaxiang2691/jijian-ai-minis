@@ -2734,6 +2734,8 @@
     <string name="response_idle_timeout_2min_default">2 分钟（默认）</string>
     <string name="response_idle_timeout_5min">5 分钟</string>
     <string name="response_idle_timeout_10min">10 分钟</string>
+    <string name="response_idle_timeout_2min">2 分钟</string>
+    <string name="response_idle_timeout_10min_default">10 分钟（默认）</string>
     <string name="response_idle_timeout_30min">30 分钟</string>
     <string name="response_idle_timeout_60min">60 分钟</string>
     <string name="response_idle_timeout_custom">自定义…</string>

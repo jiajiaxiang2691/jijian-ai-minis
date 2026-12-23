@@ -2942,6 +2942,8 @@
     <string name="response_idle_timeout_2min_default">2 minutes (default)</string>
     <string name="response_idle_timeout_5min">5 minutes</string>
     <string name="response_idle_timeout_10min">10 minutes</string>
+    <string name="response_idle_timeout_2min">2 minutes</string>
+    <string name="response_idle_timeout_10min_default">10 minutes (default)</string>
     <string name="response_idle_timeout_30min">30 minutes</string>
     <string name="response_idle_timeout_60min">60 minutes</string>
     <string name="response_idle_timeout_custom">Custom…</string>
