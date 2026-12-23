@@ -12777,7 +12777,7 @@ class ChatViewModel(
             // And whether the one same-model retry after a 429 with nowhere
             // to fall back to has been used (per member).
             var retryCause: com.openminis.app.data.model.LLMError? = null
-            var rateLimitRetried = false
+            var rateLimitRetryCount = 0 // [T-429-backoff] per member, up to MAX_RATE_LIMIT_RETRIES
             // [T-callback-queued-reminder] The reminder this turn's request
             // carries, kept across its retries so every attempt sends the same
             // text. See QueuedCallbackReminder.
@@ -13843,8 +13843,16 @@ class ChatViewModel(
                     // 2026-10-29). Only after that retry fails does it fall
                     // back as before.
                     val limited = (actual as? com.openminis.app.data.model.LLMError.RateLimited)?.withCause(retryCause)
-                    val limitedWait = limited?.sameModelRetryDelaySec
-                    val sameModelFirst = limited != null && limitedWait != null && !rateLimitRetried &&
+                    // [T-429-backoff] Up to 5 waited retries on the same model
+                    // (Retry-After capped at 60 s, else 5/10/20/40/60 s), but
+                    // only when this attempt produced no text/tool calls yet:
+                    // re-sending a round that already streamed output could
+                    // duplicate tool execution.
+                    val rateLimitBudgetLeft = limited != null &&
+                        rateLimitRetryCount < com.openminis.app.data.model.RateLimitText.MAX_RATE_LIMIT_RETRIES &&
+                        turnTextSb.isEmpty() && toolCalls.isEmpty()
+                    val limitedWait = if (rateLimitBudgetLeft) limited?.retryDelaySec(rateLimitRetryCount + 1) else null
+                    val sameModelFirst = limited != null && limitedWait != null &&
                         _selectedGroupId.value == null
                     val nextCandidate = if (!shouldFallback || sameModelFirst) {
                         null
@@ -13907,7 +13915,7 @@ class ChatViewModel(
                         // on B that one 1s retry would have survived burned B
                         // instead. iOS gives each entry its own ladder.
                         retryAttempt = 0
-                        rateLimitRetried = false
+                        rateLimitRetryCount = 0 // [T-429-backoff] fresh budget per member
                         // [T-fallback-respects-user-switch] The fallback is this
                         // turn's business; the session binding is the user's. If
                         // selectEntry swapped the class-level provider while this
@@ -13955,19 +13963,27 @@ class ChatViewModel(
                         // same model once after the server's Retry-After (up to
                         // 30 s, else 5 s) instead of failing - iOS / Windows
                         // do the same. A Retry-After over 30 s fails at once.
-                        if (limited != null && limitedWait != null && !rateLimitRetried) {
-                            rateLimitRetried = true
+                        if (limited != null && limitedWait != null) {
+                            rateLimitRetryCount += 1
                             retryCause = limited
                             if (!kotlin.coroutines.coroutineContext.isActive) throw CancellationException("stopped before retry countdown")
                             val errDesc = limited.message ?: "Rate limited"
                             Log.w(TAG, "🔁 HTTP 429 on ${currentProvider.model.displayName}, no other model - retrying it in ${limitedWait}s: $errDesc")
                             withContext(Dispatchers.Main) {
-                                _autoRetryAttempt.value = 1
-                                _autoRetryMax.value = 1   // [PAR-261111-04] one attempt, as its RetryLog record
+                                _autoRetryAttempt.value = rateLimitRetryCount
+                                _autoRetryMax.value = com.openminis.app.data.model.RateLimitText.MAX_RATE_LIMIT_RETRIES
+                                // [T-429-backoff] Say why we are waiting, in the
+                                // existing inline error banner; the countdown
+                                // badge ticks the seconds down. Stop cancels
+                                // the delay below.
+                                setInlineError(
+                                    "Rate limited — retrying automatically in ${limitedWait}s " +
+                                        "($rateLimitRetryCount/${com.openminis.app.data.model.RateLimitText.MAX_RATE_LIMIT_RETRIES})\n$errDesc"
+                                )
                                 _retryLog.value = RetryLog.append(
                                     _retryLog.value,
-                                    attempt = 1,
-                                    maxAttempts = 1,
+                                    attempt = rateLimitRetryCount,
+                                    maxAttempts = com.openminis.app.data.model.RateLimitText.MAX_RATE_LIMIT_RETRIES,
                                     atMs = System.currentTimeMillis(),
                                     error = errDesc,
                                     model = currentProvider.model.displayName,
