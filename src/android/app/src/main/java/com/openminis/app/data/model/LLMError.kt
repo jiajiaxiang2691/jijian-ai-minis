@@ -276,3 +276,97 @@ object CertificateErrorText {
                 "the proxy and retry."
     }
 }
+
+/**
+ * A provider refusing the request because `max_tokens` (or its
+ * `max_completion_tokens` / `max_output_tokens` spellings) is over what the
+ * model accepts: HTTP 400 naming the field and saying it is invalid / too
+ * large / over a stated limit. The defaults now ask for 128K, so this is
+ * the safety net that makes asking big safe: the caller steps the value
+ * down (the limit the message states when it states one, else half) and
+ * re-sends on the same model, at most [MAX_STEPS] times, instead of
+ * failing or falling back. Pure text logic, mirrored by iOS
+ * `MaxTokensDowngrade` (LLMError.swift); the 429 ladder is a different
+ * error family ([LLMError.RateLimited]) and never reaches here.
+ */
+object MaxTokensDowngrade {
+    /** Step-downs allowed per model before the error surfaces as before. */
+    const val MAX_STEPS = 4
+
+    /** Never step below this: a smaller budget cannot hold a useful reply. */
+    const val MIN_TOKENS = 256
+
+    private val FIELD_NAMES = listOf(
+        "max_tokens", "max_completion_tokens", "max_output_tokens",
+        "maxoutputtokens", "max output tokens", "max tokens",
+    )
+    private val REJECTION_PHRASES = listOf(
+        "invalid", "too large", "too big", "too high", "exceed", "at most",
+        "greater than", "maximum allowed", "must be less",
+        "less than or equal", "out of range", "valid range", "range of",
+    )
+    private val MARKED_STATUS = Regex("""(?:\[|http |error |status(?: code)?:? )([1-5]\d\d)\b""")
+    private val GROUPED_DIGITS = Regex("""(?<=\d),(?=\d{3}\b)""")
+    private val LIMIT_PATTERNS = listOf(
+        Regex("""at most (\d+)"""),
+        Regex("""no more than (\d+)"""),
+        Regex("""less than or equal to (\d+)"""),
+        Regex("""(?:<=|≤)\s*(\d+)"""),
+        Regex("""(?:maximum|max|limit)(?: allowed)?(?: value| number of output tokens)? (?:is|of|:|=) (\d+)"""),
+        Regex("""up to (\d+) (?:output |completion )?tokens"""),
+        Regex("""\d+ > (\d+)"""),
+        Regex("""\[\s*\d+\s*,\s*(\d+)\s*\]"""),
+    )
+
+    /**
+     * Whether [message] is this rejection. A known HTTP status other than
+     * 400 rules it out; so does an explicit status marker in the text
+     * (`[401]`, `HTTP 403`, `error 404`) — providers that lose the status
+     * still match on the wording.
+     */
+    fun isRejection(message: String, statusCode: Int? = null): Boolean {
+        if (statusCode != null && statusCode != 400) return false
+        val text = message.lowercase()
+        // "Unsupported parameter: 'max_tokens' is not supported ... Use
+        // 'max_completion_tokens' instead" is about the parameter NAME;
+        // sending a smaller number under the same name changes nothing.
+        if ("not supported" in text && "instead" in text) return false
+        val marked = MARKED_STATUS.find(text)?.groupValues?.get(1)?.toIntOrNull()
+        if (marked != null && marked != 400) return false
+        if (FIELD_NAMES.none { it in text }) return false
+        return REJECTION_PHRASES.any { it in text }
+    }
+
+    /**
+     * The next value to send after this rejection, or null when the
+     * message is not one / [current] is already at the floor. The limit
+     * stated in the message wins when it is usable (below [current], at
+     * or above the floor); otherwise half of [current].
+     */
+    fun nextTokens(message: String, current: Int, statusCode: Int? = null): Int? {
+        if (current <= MIN_TOKENS || !isRejection(message, statusCode)) return null
+        statedLimit(message, current)?.let { return it }
+        val halved = maxOf(MIN_TOKENS, current / 2)
+        return if (halved < current) halved else null
+    }
+
+    /**
+     * The output limit the message states ("at most 16384", "<= 8192",
+     * "128000 > 64000", "valid range [1, 8192]"), when one is stated and
+     * usable. The largest candidate below [current] wins: anchored
+     * patterns only, so a stray number elsewhere in the prose (a context
+     * window, a request id) is not mistaken for the limit.
+     */
+    fun statedLimit(message: String, current: Int): Int? {
+        val text = GROUPED_DIGITS.replace(message.lowercase(), "")
+        var best: Int? = null
+        for (pattern in LIMIT_PATTERNS) {
+            for (match in pattern.findAll(text)) {
+                val n = match.groupValues.getOrNull(1)?.toIntOrNull() ?: continue
+                if (n < MIN_TOKENS || n >= current) continue
+                if (best == null || n > best) best = n
+            }
+        }
+        return best
+    }
+}
