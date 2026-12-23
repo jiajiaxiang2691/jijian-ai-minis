@@ -67,7 +67,7 @@ class AnthropicProvider internal constructor(
      * reply's `anthropic-ratelimit-unified-*` headers feed its quota.
      */
     var quotaInstanceId: String? = null
-    override val defaultMaxOutputTokens: Int get() = 64_000
+    override val defaultMaxOutputTokens: Int get() = 128_000
 
     /**
      * [T-android-enhanced-cache] Enhanced Cache toggle — when true, every
@@ -95,7 +95,7 @@ class AnthropicProvider internal constructor(
 
     private val baseClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.MINUTES)
+        .readTimeout(30, TimeUnit.MINUTES)
         .writeTimeout(30, TimeUnit.SECONDS)
         // [T-android-stale-conn-retry-hang] Shared pool — see NetworkMonitor.
         // Network-transition eviction must reach provider connections.
