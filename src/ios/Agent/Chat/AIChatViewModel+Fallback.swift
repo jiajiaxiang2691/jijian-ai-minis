@@ -207,15 +207,20 @@ extension AIChatViewModel {
     /// [FIX-261029-08] The countdown before the one same-model retry after a
     /// 429 (`RateLimitInfo.sameModelRetryDelay`), shown like the auto-retry
     /// countdown: the error on the row and "Retry in Ns".
-    func waitBeforeRateLimitRetry(seconds: Int, error: LLMError, chatMessage: ChatMessage?) async throws {
+    func waitBeforeRateLimitRetry(seconds: Int, error: LLMError, chatMessage: ChatMessage?,
+                                  attempt: Int = 1, maxAttempts: Int = RateLimitInfo.maxRateLimitRetries) async throws {
         try Task.checkCancellation()
-        logger.info("🔁ROUTE HTTP 429, no other model to move to — retrying the same model in \(seconds)s")
-        self.autoRetryMax = 1
-        self.autoRetryAttempt = 1
-        chatMessage?.error = error.errorDescription
+        logger.info("🔁ROUTE HTTP 429, no other model to move to — retrying the same model in \(seconds)s (attempt \(attempt)/\(maxAttempts))")
+        self.autoRetryMax = maxAttempts
+        self.autoRetryAttempt = attempt
+        // [T-429-backoff] Say why we are waiting, in the existing error row;
+        // the countdown pill next to it ticks the seconds down. Stop cancels
+        // the sleep below via Task cancellation.
+        chatMessage?.error = AppLocalized("Rate limited — retrying automatically in \(seconds)s (\(attempt)/\(maxAttempts))")
+            + "\n" + (error.errorDescription ?? "")
         RetryLogStore.shared.record(RetryLogEvent(
             kind: .autoRetry,
-            attempt: 1, maxAttempts: 1, delaySeconds: seconds,
+            attempt: attempt, maxAttempts: maxAttempts, delaySeconds: seconds,
             reason: Self.retryLogReason(error),
             model: retryLogModelLabel(entryId: resolveCurrentEntry()?.id)
         ), key: retryLogKey)
@@ -303,14 +308,14 @@ extension AIChatViewModel {
         // the one same-model retry, so it waits first (Retry-After, or the
         // short default) - it used to go out at once and meet the same 429
         // (GH #503: 1.6 s later). A Retry-After over the limit ends here.
-        var sameModelRateLimitRetried = false
+        var rateLimitRetryCount = 0
         /// What started this call's re-sends, kept for a 429 that ends them.
         var carriedCause: Error? = priorError
         if let prior = priorError, let info = prior.rateLimitInfo,
            !hasUntriedFallback(groupId: activeGroupId, entryId: currentEntryId, tried: triedEntries) {
-            guard let delay = info.sameModelRetryDelay else { throw prior }
-            sameModelRateLimitRetried = true
-            try await waitBeforeRateLimitRetry(seconds: delay, error: prior, chatMessage: chatMessage)
+            rateLimitRetryCount = 1
+            try await waitBeforeRateLimitRetry(seconds: info.retryDelay(attempt: 1), error: prior,
+                                               chatMessage: chatMessage, attempt: 1)
         }
 
         do {
@@ -374,6 +379,7 @@ extension AIChatViewModel {
                     fallbackReasons.append(trailLine)
                     logger.info("🔀ROUTE provider unavailable, advancing: \(unavailableEid) → \(nextEntryId) (model=\(nextEntry.model.id) instance=\(nextEntry.providerInstanceId))")
                     triedEntries.insert(nextEntryId)
+                    rateLimitRetryCount = 0 // [T-429-backoff] fresh budget per member
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
                     var rebuiltPrompt = baseSystemPrompt
@@ -483,10 +489,12 @@ extension AIChatViewModel {
                 // and retry this model once, instead of failing - or, as the
                 // limited strategy's "fallback" with no group did, re-sending
                 // at once.
-                if let delay = error.rateLimitInfo?.sameModelRetryDelay, !sameModelRateLimitRetried,
+                if let info = error.rateLimitInfo, rateLimitRetryCount < RateLimitInfo.maxRateLimitRetries,
                    !hasUntriedFallback(groupId: activeGroupId, entryId: currentEntryId, tried: triedEntries) {
-                    sameModelRateLimitRetried = true
-                    try await waitBeforeRateLimitRetry(seconds: delay, error: error, chatMessage: chatMessage)
+                    rateLimitRetryCount += 1
+                    try await waitBeforeRateLimitRetry(seconds: info.retryDelay(attempt: rateLimitRetryCount),
+                                                       error: error, chatMessage: chatMessage,
+                                                       attempt: rateLimitRetryCount)
                     continue
                 }
                 // Provider-level error (rate limit, invalid key, provider rejection):
@@ -522,6 +530,7 @@ extension AIChatViewModel {
 
                 logger.info("🔀ROUTE advancing: \(currentEid) → \(nextEntryId) (model=\(nextEntry.model.id) instance=\(nextEntry.providerInstanceId))")
                 triedEntries.insert(nextEntryId)
+                rateLimitRetryCount = 0 // [T-429-backoff] fresh budget per member
                 currentEntryId = nextEntryId
                 currentProvider = await makeAgentProvider(for: nextEntry)
                 // Rebuild system prompt for the new model's capabilities
@@ -605,6 +614,7 @@ extension AIChatViewModel {
 
                     logger.info("🔀ROUTE always-strategy advancing: \(currentEid) → \(nextEntryId) (model=\(nextEntry.model.id) instance=\(nextEntry.providerInstanceId))")
                     triedEntries.insert(nextEntryId)
+                    rateLimitRetryCount = 0 // [T-429-backoff] fresh budget per member
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
                     var rebuiltPrompt = baseSystemPrompt
@@ -678,12 +688,14 @@ extension AIChatViewModel {
                     // started them, and give that 429 its one waited retry
                     // when there is no other member to move to.
                     let error: Error = (rawRetryError as? LLMError)?.withRateLimitCause(retryCause) ?? rawRetryError
-                    if let llm = error as? LLMError, let delay = llm.rateLimitInfo?.sameModelRetryDelay,
-                       !sameModelRateLimitRetried,
+                    if let llm = error as? LLMError, let info = llm.rateLimitInfo,
+                       rateLimitRetryCount < RateLimitInfo.maxRateLimitRetries,
                        !hasUntriedFallback(groupId: activeGroupId, entryId: currentEntryId, tried: triedEntries) {
-                        sameModelRateLimitRetried = true
+                        rateLimitRetryCount += 1
                         carriedCause = llm
-                        try await waitBeforeRateLimitRetry(seconds: delay, error: llm, chatMessage: chatMessage)
+                        try await waitBeforeRateLimitRetry(seconds: info.retryDelay(attempt: rateLimitRetryCount),
+                                                           error: llm, chatMessage: chatMessage,
+                                                           attempt: rateLimitRetryCount)
                         continue
                     }
                     // Auto-retry exhausted — attempt group fallback
@@ -718,6 +730,7 @@ extension AIChatViewModel {
 
                     logger.info("🔀ROUTE after retry exhaustion, advancing: \(currentEid) → \(nextEntryId) (model=\(nextEntry.model.id) instance=\(nextEntry.providerInstanceId))")
                     triedEntries.insert(nextEntryId)
+                    rateLimitRetryCount = 0 // [T-429-backoff] fresh budget per member
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
                     var rebuiltPrompt = baseSystemPrompt
