@@ -40,6 +40,19 @@ sealed class LLMError(message: String, cause: Throwable? = null) : Exception(mes
             }
 
         /**
+         * [T-429-backoff] Wait before same-model retry [attempt] (1-based)
+         * after this 429: the server's Retry-After when it sends one
+         * (capped at 60 s), otherwise the 5/10/20/40/60 s ladder. Relay
+         * endpoints cap pending requests per key and the agent loop sends
+         * tool rounds back to back, so one retry was not enough.
+         */
+        fun retryDelaySec(attempt: Int): Int {
+            retryAfterSec?.let { return it.coerceIn(1, 60) }
+            val idx = attempt.coerceIn(1, RateLimitText.BACKOFF_SEC.size) - 1
+            return RateLimitText.BACKOFF_SEC[idx]
+        }
+
+        /**
          * This 429 as the answer to a re-send that [prior] made necessary. A
          * 429 that already names a cause is unchanged; a bare prior 429 adds
          * nothing; a prior 429 with a cause hands it on.
@@ -170,6 +183,10 @@ object RateLimitText {
     const val MAX_SAME_MODEL_WAIT_SEC = 30
     /** The wait when the server sends no Retry-After. */
     const val DEFAULT_SAME_MODEL_WAIT_SEC = 5
+    /** [T-429-backoff] Same-model retries after a 429 before giving up. */
+    const val MAX_RATE_LIMIT_RETRIES = 5
+    /** [T-429-backoff] Backoff when the server sends no Retry-After. */
+    val BACKOFF_SEC = intArrayOf(5, 10, 20, 40, 60)
 
     fun message(retryAfterSec: Int?, detail: String?, priorCause: String?): String {
         val status = buildString {
