@@ -266,7 +266,7 @@ struct ProviderInstanceDetailView: View {
 
             // MARK: Response idle timeout (OpenAI-compatible providers)
             // [T-sse-idle-timeout] Not for Codex sign-in, nor for any other
-            // provider type: their streams keep the 120 s default.
+            // provider type: their streams keep the 600 s default.
             // [FIX-261029-08] The Responses API format reads it too.
             if (instance.providerType == .openAI || instance.providerType == .openAIResponses)
                 && !(instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil) {
@@ -729,9 +729,9 @@ struct ProviderInstanceDetailView: View {
 
     private static func responseIdleLabel(_ seconds: Int) -> String {
         switch seconds {
-        case 120: return AppLocalized("2 minutes (default)")
+        case 120: return AppLocalized("2 minutes")
         case 300: return AppLocalized("5 minutes")
-        case 600: return AppLocalized("10 minutes")
+        case 600: return AppLocalized("10 minutes (default)")
         case 1800: return AppLocalized("30 minutes")
         case 3600: return AppLocalized("60 minutes")
         default: return AppLocalized("\(seconds) seconds")
