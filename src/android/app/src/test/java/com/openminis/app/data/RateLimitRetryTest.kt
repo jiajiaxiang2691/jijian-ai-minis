@@ -84,6 +84,13 @@ class RateLimitRetryTest {
         assertEquals("Rate limited", bare.fallbackReason)
     }
 
+    @Test fun `429 backoff honours Retry-After capped at 60, else 5-10-20-40-60`() {
+        assertEquals(listOf(5, 10, 20, 40, 60), (1..5).map { LLMError.RateLimited().retryDelaySec(it) })
+        assertEquals(12, LLMError.RateLimited(retryAfterSec = 12).retryDelaySec(3))
+        assertEquals(60, LLMError.RateLimited(retryAfterSec = 300).retryDelaySec(1))
+        assertEquals(1, LLMError.RateLimited(retryAfterSec = 0).retryDelaySec(1))
+    }
+
     @Test fun `a large request is given 1_2 s per 1000 tokens for its first byte, up to 600 s`() {
         fun w(idle: Int, tokens: Int) = ResponseIdleTimeoutSetting.firstAnswerWaitSeconds(idle, tokens)
         assertEquals(
@@ -104,12 +111,13 @@ class RateLimitRetryTest {
         assertTrue(src.contains("val delaySec = autoRetryDelaySec(retryAttempt, actual)"))
         assertTrue("the agent loop hands the request size to the provider",
             src.contains("?.expectedPromptTokens = dispatchInputTokens"))
-        assertTrue("a 429 with nowhere to fall back retries the same model once",
-            src.contains("if (limited != null && limitedWait != null && !rateLimitRetried) {"))
+        assertTrue("a 429 with nowhere to fall back retries the same model with backoff",
+            src.contains("if (limited != null && limitedWait != null) {")
+                && src.contains("rateLimitRetryCount < com.openminis.app.data.model.RateLimitText.MAX_RATE_LIMIT_RETRIES"))
         assertTrue("and the final error keeps its cause", src.contains("throw finalError  // re-throw unwrapped, all fallbacks exhausted"))
         // A session bound to one model (no group) retries the same model
         // before its default-group route takes the 429 to another vendor.
-        assertTrue(src.contains("val sameModelFirst = limited != null && limitedWait != null && !rateLimitRetried &&\n" +
+        assertTrue(src.contains("val sameModelFirst = limited != null && limitedWait != null &&\n" +
             "                        _selectedGroupId.value == null"))
         assertTrue(src.contains("val nextCandidate = if (!shouldFallback || sameModelFirst) {"))
     }
