@@ -1490,9 +1490,9 @@ private fun ResponseIdleTimeoutSection(instanceId: String) {
     var menuOpen by remember { mutableStateOf(false) }
     var customOpen by remember { mutableStateOf(false) }
     fun label(s: Int): String = when (s) {
-        120 -> context.getString(R.string.response_idle_timeout_2min_default)
+        120 -> context.getString(R.string.response_idle_timeout_2min)
         300 -> context.getString(R.string.response_idle_timeout_5min)
-        600 -> context.getString(R.string.response_idle_timeout_10min)
+        600 -> context.getString(R.string.response_idle_timeout_10min_default)
         1800 -> context.getString(R.string.response_idle_timeout_30min)
         3600 -> context.getString(R.string.response_idle_timeout_60min)
         else -> context.getString(R.string.response_idle_timeout_seconds, s)
