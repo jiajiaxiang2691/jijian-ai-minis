@@ -155,7 +155,7 @@ class ChatViewModel(
          * [T-android-concurrent-tools] Ceiling on tool calls executed at once
          * within one assistant turn.
          *
-         * iOS uses 10 (AIChatViewModel+ConcurrentTools.maxConcurrentTools) and
+         * iOS uses 20 (AIChatViewModel+ConcurrentTools.maxConcurrentTools) and
          * this matches it deliberately, so a turn behaves the same on both
          * platforms. The number is not about the model — providers rarely emit
          * more than a handful — but about the device: each shell_execute forks
@@ -164,7 +164,7 @@ class ChatViewModel(
          * unbounded fan-out would finish. Calls past the ceiling wait for a
          * permit and run as slots free, so nothing is dropped or reordered.
          */
-        const val MAX_CONCURRENT_TOOLS = 10
+        const val MAX_CONCURRENT_TOOLS = 20
 
         /** [T-android-parity-fixes] Ceiling on shell_execute `timeout`, stated
          *  in the tool schema (AgentTools.shellExecuteDefinition). */
@@ -667,26 +667,22 @@ class ChatViewModel(
          * [finalizeAtTurnLimit] — so the user gets an inline explanation +
          * Resume button rather than a silently stuck "thinking" indicator.
          * Mirrors iOS AIChatViewModel.maxAgentTurns; the value lives in
-         * [com.openminis.app.agent.AgentLoopLimits] (500), shared with
+         * [com.openminis.app.agent.AgentLoopLimits] (2000), shared with
          * HelperRunner.MAX_TURNS.
          */
         private const val MAX_AGENT_TURNS = com.openminis.app.agent.AgentLoopLimits.MAX_AGENT_TURNS
         private const val MIN_MAX_TOKENS = 1024
         /**
          * Hard ceiling on max_tokens we ever send to a provider, regardless
-         * of what the model itself claims. Some models advertise 128K+
-         * output windows that in practice produce wandering, low-signal
-         * responses and burn through context budget; cap so a single turn
-         * can't run away. Mirrors iOS AIChatViewModel.globalMaxTokensCeiling.
-         * [T-android-global-max-tokens-128k] Raised 64K → 128K (iOS 8a401ab6):
-         * 64K clipped newer large-output models AND the number-budget thinking
-         * tiers whose budget is carved out of max_tokens (Anthropic legacy
-         * high/xhigh/max, Qwen thinking_budget — DashScope clamps it strictly
-         * below max_completion_tokens). Raising only lifts the upper bound —
-         * the value is still clamped by the model's own maxOutputTokens and
-         * the remaining context window in dynamicMaxTokens().
+         * of what the model itself claims. Mirrors iOS
+         * AIChatViewModel.globalMaxTokensCeiling. Raised 64K → 128K → 1M: the
+         * request budget is pulled all the way up, and a provider that
+         * rejects an over-large max_tokens gets the automatic step-down
+         * retry (MaxTokensDowngrade), so asking big is safe. The value is
+         * still clamped by the model's own maxOutputTokens and the remaining
+         * context window in dynamicMaxTokens().
          */
-        private const val GLOBAL_MAX_TOKENS_CEILING = 128_000
+        private const val GLOBAL_MAX_TOKENS_CEILING = 1_000_000
         /**
          * Sentinel prefix on synthetic tool_result output marking
          * user-cancelled calls. Aligned with iOS
@@ -2058,6 +2054,19 @@ class ChatViewModel(
     /** Disk paths of outputs the ladder already offloaded, so a re-apply writes nothing. */
     private val trimOffloadPaths = HashMap<String, String>()
 
+    /**
+     * Per-model max_tokens step-down after a provider rejected the asked
+     * value as over its limit (MaxTokensDowngrade): the value to cap at,
+     * and how many step-downs this model has used (at most
+     * MaxTokensDowngrade.MAX_STEPS). Read by dynamicMaxTokens, so the
+     * lowered value also governs the NEXT agent-loop round instead of
+     * re-asking the rejected number every round. In memory only, keyed by
+     * model id; the 429 retry budget is separate and untouched. Mirrors
+     * iOS AIChatViewModel.maxTokensDowngradeOverrides.
+     */
+    private val maxTokensDowngradeOverrides = HashMap<String, Int>()
+    private val maxTokensDowngradeSteps = HashMap<String, Int>()
+
     private val trimOffloader = ContextTrimPlanner.Offloader { content, toolId, toolName ->
         // [PAR-261111-04] The sandbox the tools read: a sub agent's parent's.
         val sid = fsSessionId
@@ -2080,9 +2089,12 @@ class ChatViewModel(
         val provider = currentProvider
         val model = currentModel
         val maxOut = if (provider != null && model != null) {
-            minOf(GLOBAL_MAX_TOKENS_CEILING, provider.effectiveMaxOutputTokens(model))
+            minOf(
+                GLOBAL_MAX_TOKENS_CEILING, provider.effectiveMaxOutputTokens(model),
+                maxTokensDowngradeOverrides[model.id] ?: Int.MAX_VALUE,
+            )
         } else {
-            16_384
+            128_000
         }
         return ContextTrimPlanner.watermarks(window, fixed, maxOut)
     }
@@ -11326,11 +11338,20 @@ class ChatViewModel(
      * @param lastContextTokens API-reported input token count from the last call (0 = first call).
      */
     private fun dynamicMaxTokens(provider: LLMProvider, lastContextTokens: Int = 0): Int {
-        val model = currentModel ?: return minOf(GLOBAL_MAX_TOKENS_CEILING, provider.defaultMaxOutputTokens)
+        // A step-down a provider rejection forced for this model caps every
+        // later request too (applyMaxTokensDowngrade), not just the retry.
+        // Keyed by the PROVIDER's model: that is the model the request (and
+        // any rejection of it) actually names, even mid-fallback.
+        val downgradeCap = maxTokensDowngradeOverrides[provider.model.id] ?: Int.MAX_VALUE
+        val model = currentModel ?: return minOf(
+            GLOBAL_MAX_TOKENS_CEILING, provider.defaultMaxOutputTokens, downgradeCap,
+        )
         // Ceiling: min(global cap, model.maxOutputTokens-or-provider-default).
-        // The global cap means we never send more than 128K regardless of
-        // what the model claims it can output.
-        val maxOutputCeiling = minOf(GLOBAL_MAX_TOKENS_CEILING, provider.effectiveMaxOutputTokens(model))
+        // The global cap (1M) plus any step-down a provider rejection
+        // already forced for this model.
+        val maxOutputCeiling = minOf(
+            GLOBAL_MAX_TOKENS_CEILING, provider.effectiveMaxOutputTokens(model), downgradeCap,
+        )
         // Context window: model.contextWindow if known, else the shared
         // model-id heuristic. [T-anthropic-context-window] Route through
         // LLMModel.contextWindowTokens so the corrected Claude-1M / Gemini-1M
@@ -11362,6 +11383,36 @@ class ChatViewModel(
             android.util.Log.i(TAG, "dynamicMaxTokens: $result (remaining=$remaining, ceiling=$maxOutputCeiling, window=$contextWindow, input=$inputTokens, model=${model.id})")
         }
         return result
+    }
+
+    /**
+     * Record a max_tokens step-down for [modelId] when [error] is the
+     * provider rejecting the sent value as over its limit
+     * (MaxTokensDowngrade), and return the value to re-send with. Null when
+     * the error is anything else — including a 429, whose retry budget is
+     * separate — or when this model has used its step-downs. The override
+     * is stored on the view model, so dynamicMaxTokens applies it to the
+     * retry AND to every later round of this session.
+     */
+    private fun applyMaxTokensDowngrade(
+        error: com.openminis.app.data.model.LLMError.ProviderError,
+        modelId: String,
+        sentMaxTokens: Int,
+    ): Int? {
+        val steps = maxTokensDowngradeSteps[modelId] ?: 0
+        if (steps >= com.openminis.app.data.model.MaxTokensDowngrade.MAX_STEPS) return null
+        val next = com.openminis.app.data.model.MaxTokensDowngrade.nextTokens(
+            error.detail, sentMaxTokens, error.httpStatus,
+        ) ?: return null
+        maxTokensDowngradeOverrides[modelId] = next
+        maxTokensDowngradeSteps[modelId] = steps + 1
+        AppLogger.warning(
+            TAG,
+            "max_tokens rejected for $modelId at $sentMaxTokens; stepping down to $next " +
+                "(step ${steps + 1}/${com.openminis.app.data.model.MaxTokensDowngrade.MAX_STEPS}): " +
+                error.detail.take(200),
+        )
+        return next
     }
 
     // ─── Context Window Offload ──────────────────────────────────────────────
@@ -12778,6 +12829,8 @@ class ChatViewModel(
             // to fall back to has been used (per member).
             var retryCause: com.openminis.app.data.model.LLMError? = null
             var rateLimitRetryCount = 0 // [T-429-backoff] per member, up to MAX_RATE_LIMIT_RETRIES
+            // What the last attempt actually sent, for a max_tokens step-down.
+            var lastSentMaxTokens = 0
             // [T-callback-queued-reminder] The reminder this turn's request
             // carries, kept across its retries so every attempt sends the same
             // text. See QueuedCallbackReminder.
@@ -12964,9 +13017,10 @@ class ChatViewModel(
                         // its first byte (1.2 s per 1000 tokens, up to 600 s).
                         (currentProvider as? com.openminis.app.provider.openai.OpenAIProvider)
                             ?.expectedPromptTokens = dispatchInputTokens
+                        lastSentMaxTokens = dynamicMaxTokens(currentProvider, dispatchInputTokens)
                         currentProvider.streamMessage(
                             requestMessages,
-                            loopSystemPrompt, dynamicMaxTokens(currentProvider, dispatchInputTokens),
+                            loopSystemPrompt, lastSentMaxTokens,
                             tools = if (helperWrapUpInjected) emptyList() else agentTools,
                             // [T-switch-model-thinking-gate] Gate on the provider that
                             // serves THIS turn. selectEntry swaps the class-level
@@ -13716,6 +13770,30 @@ class ChatViewModel(
                     // Gated on the provider having ACTUALLY said "too long", so
                     // no other 400 can trigger a history mutation.
                     val overflowErr = actual as? com.openminis.app.data.model.LLMError.ProviderError
+                    // max_tokens over the model's limit: step it down and
+                    // re-send on the SAME member (the override also caps
+                    // later rounds). Before group fallback and the 429
+                    // branch — this error is neither, and another member
+                    // would only be asked the same over-large number. The
+                    // 429 budget is not touched. Only re-send when this
+                    // attempt produced no text/tool calls yet (the 429
+                    // rule): re-sending a round that already streamed
+                    // output could duplicate tool execution. With output
+                    // already streamed the override is still recorded, so
+                    // the next round asks the lowered value.
+                    if (overflowErr != null) {
+                        val downgraded = applyMaxTokensDowngrade(
+                            overflowErr, currentProvider.model.id, lastSentMaxTokens,
+                        )
+                        if (downgraded != null && turnTextSb.isEmpty() && toolCalls.isEmpty()) {
+                            turnTextSb.setLength(0)
+                            currentTextBlockSb = null
+                            turnThinking.clear()
+                            toolCalls.clear()
+                            toolCallSignatures.clear()
+                            continue
+                        }
+                    }
                     // [FIX-261029-04] (OpenMinis#485) A request refused for its
                     // BYTE size ("[413] 请求体过大", an image over the provider's
                     // limit). Another model behind the same relay hits the same
@@ -18307,6 +18385,8 @@ Memory system (currently DISABLED):
         // model to rg (not in the default rootfs, hence the install-once step).
         // Mirrors iOS AIChatViewModel.baseSystemPrompt.
         val base = identitySection + """You should proactively use shell commands to accomplish the user's tasks — installing packages (apk add), writing and running scripts, managing files, networking, and any other operations a Linux terminal can perform.
+
+Use every tool you have. When the user asks you to make, find, fix, or do something, do it with tools instead of only describing how it could be done: search and read with the browser, run commands in the terminal, read and write files, check memory, and delegate to sub agents — whichever of these the task can use, use them, in combination, without waiting to be told tool by tool. For a complex task, split it into independent parts FIRST and run them in parallel: issue several tool calls in the same turn, and when subagent_task is in your tool list, delegate several sub agents at once (for example a poster: one writes the copy, one finds or generates the images, one builds the layout — all at the same time), then collect their results, verify them, and assemble the final deliverable yourself. Never run independent work one piece at a time, and never sit idle waiting on one part while another could be moving. Only a simple question that needs no tool gets a plain chat answer.
 
 Available tools:
 - shell_execute: Run any shell command. Each invocation is an isolated process with stdout/stderr captured. Prefer this for most tasks — it is a real Linux environment with persistent filesystem. Common tools (python3, pip, curl, wget, git, ssh, etc.) can be installed via apk add; Python packages via pip install. Use `which <cmd>` to check if a tool is already installed before running apk add — many packages persist across sessions. When you need to wait before checking results (e.g. polling, waiting for a process), use the `delay` parameter instead of `sleep` in the command — delay blocks the agent flow without occupying the shell, so other concurrent tasks can use it during the wait. This avoids resource contention. Execution discipline for long-running or dispatched work: make tool calls immediately instead of describing intentions, and keep working until the task is complete. Within a turn, `delay` is your wait mechanism — to follow up on something still running, chain delay-then-check calls at a task-appropriate interval until you have the result or hit a sensible retry cap. For a check that should happen AFTER this turn ends, register it by running `minis-scheduled create …` via shell_execute (see the CLI list) — it fires a new turn at the scheduled time through a system alarm. NEVER end a turn with a promise of future action: 'I'll keep monitoring', 'will sync the result later', and ending right after a single still-running status check with 'let's keep waiting' are all the same violation — once your turn ends, NOTHING runs until the user's next message. If polling to completion is genuinely not worth blocking the turn, close honestly instead: either register a `minis-scheduled` follow-up (say so, with its task id) or state that you will only learn the outcome when the user next messages; see 'Scheduled tasks' later in this prompt.
