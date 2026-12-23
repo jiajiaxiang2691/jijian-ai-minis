@@ -184,6 +184,22 @@ struct RateLimitInfo: Sendable, Equatable {
         return ra <= Self.maxSameModelWait ? max(1, ra) : nil
     }
 
+    /// [T-429-backoff] Same-model retries after a 429 before giving up.
+    /// Relay endpoints cap pending requests per key, and the agent loop
+    /// sends tool rounds back to back, so one retry was not enough.
+    static let maxRateLimitRetries = 5
+    /// Backoff when the server sends no Retry-After (seconds).
+    static let rateLimitBackoff = [5, 10, 20, 40, 60]
+
+    /// Wait before same-model retry `attempt` (1-based) after this 429:
+    /// the server's Retry-After when it sends one (capped at 60 s),
+    /// otherwise the exponential ladder above.
+    func retryDelay(attempt: Int) -> Int {
+        if let ra = retryAfterSeconds { return min(60, max(1, ra)) }
+        let idx = min(max(attempt, 1), Self.rateLimitBackoff.count) - 1
+        return Self.rateLimitBackoff[idx]
+    }
+
     var message: String {
         var status = "HTTP 429"
         if let ra = retryAfterSeconds { status += ", retry after \(ra) s" }
