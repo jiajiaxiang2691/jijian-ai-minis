@@ -178,18 +178,18 @@ object AgentJobRegistry {
      * PARENT conversation (design §4.3; was 3 for all parents together).
      *
      * Counted per parent so one conversation's fan-out never starves
-     * another's: each parent has its own 3, and a parent that is full queues
+     * another's: each parent has its own 8, and a parent that is full queues
      * only its OWN further delegations. Scheduled child-of-current runs count
-     * against their parent's 3 like any delegation.
+     * against their parent's 8 like any delegation.
      *
      * These jobs do NOT take one of SessionConcurrencyManager's slots
      * ([com.openminis.app.service.SessionConcurrencyManager.MAX_CONCURRENT]):
      * a child's loop skips acquireSlot (`helperConfig != null`). A parent
      * awaiting its helper holds its own slot, so routing helpers through the
      * same pool would deadlock every parent behind its own children (§4.4).
-     * Worst case is therefore 6 parents × 3 children + 6 = 24 loops.
+     * Worst case is therefore 12 parents × 8 children + 12 = 108 loops.
      */
-    const val MAX_CONCURRENT_CHILD_JOBS_PER_PARENT = 3
+    const val MAX_CONCURRENT_CHILD_JOBS_PER_PARENT = 8
 
     /**
      * [T-loadtest-limits] The per-parent cap admission uses:
@@ -340,11 +340,11 @@ object AgentJobRegistry {
     )
 
     /**
-     * [T-new-limits] Backlog bound PER PARENT conversation (was 10 for all
+     * [T-new-limits] Backlog bound PER PARENT conversation (30; was 10 for all
      * parents together). Past this a delegation is refused, and says so
      * plainly ("it was NOT queued").
      */
-    const val MAX_QUEUED_DELEGATIONS_PER_PARENT = 10
+    const val MAX_QUEUED_DELEGATIONS_PER_PARENT = 30
 
     private val queuedDelegations = mutableListOf<QueuedDelegation>()
 
