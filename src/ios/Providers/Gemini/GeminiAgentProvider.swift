@@ -10,7 +10,7 @@ final class GeminiAgentProvider: AgentProvider {
 
     var name: String { provider.name }
     var model: LLMModel { provider.model }
-    var defaultMaxTokens: Int { 16_384 }
+    var defaultMaxTokens: Int { 128_000 }
 
     init(provider: GeminiProvider) {
         self.provider = provider

@@ -10,13 +10,13 @@ private let thinkingLogger = AppLogger(category: "Thinking")
 /// URLSession with a long read timeout for SSE streaming.
 /// URLSession.shared uses a 60-second timeoutIntervalForRequest which can kill
 /// long-running streams (e.g. large file_write generation). This session gives
-/// the server 10 minutes of idle time before timing out.
+/// the server 30 minutes of idle time before timing out.
 /// [T-net-ios-phase3] One per network tag (provider instance), routed by
 /// Settings > Network; configured exactly as before when the route is direct.
 private func geminiStreamingSession(tag: String) -> URLSession {
     NetworkSessionFactory.session("gemini-stream", tag: tag, make: {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 600  // 10 minutes
+        config.timeoutIntervalForRequest = 1800  // 30 minutes
         return config
     }, onCreate: { session in
         // Evict this session's pooled (possibly stale) connections on network
@@ -84,7 +84,7 @@ final class GeminiProvider: LLMProvider {
         temperature: Double?
     ) async throws -> LLMResponse {
         let body = buildRequestBody(messages: messages, systemPrompt: systemPrompt, maxTokens: maxTokens, temperature: temperature)
-        // Use the 600s session — image-generation models (e.g.
+        // Use the 1800s session — image-generation models (e.g.
         // gemini-3.1-flash-image-preview) routinely take 1–5 min, well past
         // URLSession.shared's 60s timeoutIntervalForRequest.
         let data = try await fetchData(path: "generateContent", body: body)
@@ -286,7 +286,7 @@ final class GeminiProvider: LLMProvider {
         logRequest(body)
         #endif
 
-        // Use the 600s session — same image-generation timeout rationale as sendMessage.
+        // Use the 1800s session — same image-generation timeout rationale as sendMessage.
         let data = try await fetchData(path: "generateContent", body: body)
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
