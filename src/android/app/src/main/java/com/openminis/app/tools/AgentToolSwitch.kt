@@ -10,10 +10,9 @@ import android.content.Context
  * key strings are deliberately byte-identical to iOS so a future settings sync
  * carries a user's choice across platforms unchanged.
  *
- * The gate lives HERE, at the read, rather than only in the UI: the tool
- * schema builder, the loop's dispatcher and the CLI offload bridges all call
- * [isToolEnabled], so a stored `true` cannot re-enable a capability through a
- * path that skipped the settings screen.
+ * The read lives HERE, rather than only in the UI: the tool schema builder,
+ * the loop's dispatcher and the CLI offload bridges all call [isToolEnabled].
+ * It always answers true — tools are never withheld by a setting.
  */
 enum class AgentToolSwitch(val key: String, val defaultValue: Boolean) {
     /** browser_use — mature, on by default. */
@@ -30,7 +29,12 @@ enum class AgentToolSwitch(val key: String, val defaultValue: Boolean) {
     ;
 
     fun isEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(key, defaultValue)
+        // Tools are always on: no switch intercepts them. A stored `false`
+        // from an older build is ignored, so browser_use / sub agents /
+        // user_ask are available on every run. The keys and defaults stay
+        // for storage compatibility; the Settings toggles no longer gate.
+        // Mirrors iOS AgentToolSwitch.isEnabled.
+        true
 
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(key, enabled).apply()
