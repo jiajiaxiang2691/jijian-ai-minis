@@ -231,8 +231,8 @@ class OpenAIProvider private constructor(
 
     companion object {
         /** [T-android-max-tokens-default] iOS OpenAIAgentProvider.defaultMaxTokens. */
-        const val CHAT_COMPLETIONS_DEFAULT_MAX_TOKENS = 16_384
-        const val RESPONSES_DEFAULT_MAX_TOKENS = 32_768
+        const val CHAT_COMPLETIONS_DEFAULT_MAX_TOKENS = 128_000
+        const val RESPONSES_DEFAULT_MAX_TOKENS = 128_000
 
         /** [FIX-261128-01] The Responses schema's documented default. */
         internal const val RESPONSES_IMAGE_DETAIL = "auto"
@@ -545,10 +545,10 @@ class OpenAIProvider private constructor(
          * locally-hosted large models, and slow relay endpoints can legitimately
          * take well over 30s to emit the first response header, and the old
          * budget cancelled those healthy requests as false timeouts. readTimeout
-         * is 600s, so 120s stays comfortably inside it while still catching a
+         * is 1800s, so 600s stays comfortably inside it while still catching a
          * genuinely dead connection.
          */
-        private const val STREAM_TTFB_TIMEOUT_MS = 120_000L
+        private const val STREAM_TTFB_TIMEOUT_MS = 600_000L
 
         /**
          * [T-android-ttfb-upload-split / #188] Overall ceiling for the UPLOAD
@@ -855,8 +855,7 @@ class OpenAIProvider private constructor(
     /**
      * [T-android-max-tokens-default] Output budget when the model declares no
      * maxOutputTokens. Port of iOS OpenAIAgentProvider.defaultMaxTokens:
-     * 16K on Chat Completions, 32K on the Responses API (OAuth / Codex, or
-     * the per-instance switch). Android used the global 16K for both.
+     * 128K on both API paths.
      */
     override val defaultMaxOutputTokens: Int
         get() = defaultMaxOutputTokensFor(usesChatCompletionsAPI)
@@ -926,7 +925,7 @@ class OpenAIProvider private constructor(
     // identity hash so concurrent streams can be disambiguated.
     private val baseClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(600, TimeUnit.SECONDS)
+        .readTimeout(1800, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         // [T-android-stale-conn-retry-hang] Shared pool so NetworkMonitor's
         // network-transition eviction reaches THIS client's connections —
@@ -1523,10 +1522,10 @@ class OpenAIProvider private constructor(
         val watchState = CallWatchState()
         // [T-sse-idle-timeout] The per-provider setting sets the first-byte
         // budget, and raises the socket read timeout when it is above the
-        // client's 600 s so the transport does not end first.
+        // client's 1800 s so the transport does not end first.
         // [FIX-261029-08] Both API paths (Responses was fixed at 120 s), and a
-        // large request is given 1.2 s per 1000 tokens, up to 600 s. Codex
-        // sign-in has no setting row, so it reads the 120 s default.
+        // large request is given 1.2 s per 1000 tokens, up to 1800 s. Codex
+        // sign-in has no setting row, so it reads the 600 s default.
         val ttfbBudgetMs = com.openminis.app.provider.ResponseIdleTimeoutSetting.firstAnswerWaitSeconds(
             responseIdleTimeoutSec, expectedPromptTokens,
         ) * 1000L
