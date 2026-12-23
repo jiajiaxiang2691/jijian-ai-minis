@@ -14,8 +14,9 @@ import com.openminis.app.data.model.LLMMessage
  * the actual compact + offload execution lives in the agent loop, this struct
  * only answers "what state are we in?".
  *
- * Thresholds intentionally leave headroom (10k/20k/40k below the ceiling) so
- * one more agent turn can still fit before the user sees any disruption.
+ * Thresholds are pulled up: compact at 95% of the window, offload at 90%,
+ * whichever of the percentage and the old fixed headroom (10k/20k/40k below
+ * the ceiling) is later.
  */
 data class ContextPolicy(
     /** Above this token count, next tool result should be written to disk. 0 disables. */
@@ -111,10 +112,13 @@ data class ContextPolicy(
 
         /**
          * Produce the policy for a given context window size. Four tiers:
-         *   - `<32K`   → offload/compact disabled; UI tells user to start a new chat.
-         *   - `32K–64K` → offload only; exhaust line = ctx − 10k.
-         *   - `64K–128K` → offload + compact; headroom 10k for compact.
-         *   - `≥128K`  → generous offload + compact; headroom 20k.
+         *   - `<32K`   → offload/compact disabled (a summary does not fit);
+         *     UI tells user to start a new chat.
+         *   - `32K–64K` → offload at max(ctx − 10k, 90%), compact at 95%.
+         *   - `64K–128K` → offload at max(ctx − 20k, 90%), compact at
+         *     max(ctx − 10k, 95%).
+         *   - `≥128K`  → offload at max(ctx − 40k, 90%), compact at
+         *     max(ctx − 20k, 95%).
          */
         /**
          * [T-ctx-user-cap] A user-chosen group cap is NOT a model's native
@@ -127,9 +131,9 @@ data class ContextPolicy(
          * to stop compacting. iOS parity: ContextPolicy.swift `isUserCap`.
          */
         fun forUserCap(contextWindow: Int): ContextPolicy = ContextPolicy(
-            offloadThreshold = (contextWindow * 0.70).toInt(),
-            offloadTarget = (contextWindow * 0.55).toInt(),
-            compactThreshold = (contextWindow * 0.85).toInt(),
+            offloadThreshold = (contextWindow * 0.90).toInt(),
+            offloadTarget = (contextWindow * 0.70).toInt(),
+            compactThreshold = (contextWindow * 0.95).toInt(),
             exhaustedOnly = false,
             manualCompactAllowed = true,
         )
@@ -142,24 +146,27 @@ data class ContextPolicy(
                 exhaustedOnly = true,
                 manualCompactAllowed = false,
             )
+            // 32K–64K: auto-compact now on, at 95%. exhaustedOnly must go
+            // false with it, or check() would report EXHAUSTED in the
+            // offload zone before the compact line is reached.
             contextWindow < 64_000 -> ContextPolicy(
-                offloadThreshold = contextWindow - 10_000,
+                offloadThreshold = maxOf(contextWindow - 10_000, (contextWindow * 0.90).toInt()),
                 offloadTarget = contextWindow - 15_000,
-                compactThreshold = 0,
-                exhaustedOnly = true,
+                compactThreshold = (contextWindow * 0.95).toInt(),
+                exhaustedOnly = false,
                 manualCompactAllowed = true,
             )
             contextWindow < 128_000 -> ContextPolicy(
-                offloadThreshold = contextWindow - 20_000,
+                offloadThreshold = maxOf(contextWindow - 20_000, (contextWindow * 0.90).toInt()),
                 offloadTarget = contextWindow - 30_000,
-                compactThreshold = contextWindow - 10_000,
+                compactThreshold = maxOf(contextWindow - 10_000, (contextWindow * 0.95).toInt()),
                 exhaustedOnly = false,
                 manualCompactAllowed = true,
             )
             else -> ContextPolicy(
-                offloadThreshold = contextWindow - 40_000,
+                offloadThreshold = maxOf(contextWindow - 40_000, (contextWindow * 0.90).toInt()),
                 offloadTarget = contextWindow - 60_000,
-                compactThreshold = contextWindow - 20_000,
+                compactThreshold = maxOf(contextWindow - 20_000, (contextWindow * 0.95).toInt()),
                 exhaustedOnly = false,
                 manualCompactAllowed = true,
             )
