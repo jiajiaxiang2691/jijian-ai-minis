@@ -6,9 +6,9 @@ package com.openminis.app.agent
  * (HelperRunner.MAX_TURNS), so the two cannot drift apart.
  *
  * Mirrors iOS AIChatViewModel.maxAgentTurns (and helperMaxTurns, defined as
- * it). Raised 200 -> 500 on all three platforms (FEAT-261021-01); it is a
+ * it). Raised 200 -> 500 (FEAT-261021-01), then 500 -> 2000; it is a
  * backstop behind ToolLoopDetector, not the normal way a turn ends.
  */
 object AgentLoopLimits {
-    const val MAX_AGENT_TURNS = 500
+    const val MAX_AGENT_TURNS = 2000
 }
