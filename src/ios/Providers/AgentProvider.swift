@@ -517,7 +517,7 @@ protocol AgentProvider {
     /// Default max output tokens for this provider.
     var defaultMaxTokens: Int { get }
     /// [T-sse-idle-timeout] How long the agent loop waits for the next stream
-    /// event before calling the stream stalled. 120 s unless a provider says
+    /// event before calling the stream stalled. 600 s unless a provider says
     /// otherwise; only the OpenAI-compatible provider reads a per-provider
     /// setting (Chat Completions and, since FIX-261029-08, Responses). The
     /// FIRST event may take longer on a large request: see
@@ -554,7 +554,7 @@ protocol AgentProvider {
 /// sync / backup wiring for a value that describes this device's link to one
 /// server.
 enum ResponseIdleTimeoutSetting {
-    static let defaultSeconds = 120
+    static let defaultSeconds = 600
     static let minSeconds = 30
     /// No "never": a stream that really died would leave the turn waiting
     /// forever, holding a session slot and the background keep-alive.
@@ -584,15 +584,15 @@ enum ResponseIdleTimeoutSetting {
 
     /// The per-request URLSession timeout a streaming request needs so the
     /// transport does not give up before the watchdog does. nil = leave the
-    /// session's own 600 s alone.
-    static func requestTimeout(forIdleSeconds idle: Int, sessionDefault: Int = 600) -> TimeInterval? {
+    /// session's own 1800 s alone.
+    static func requestTimeout(forIdleSeconds idle: Int, sessionDefault: Int = 1800) -> TimeInterval? {
         idle > sessionDefault ? TimeInterval(idle + 30) : nil
     }
 
     /// [FIX-261029-08] The longest the first event of an answer is waited for,
     /// however large the request (a response idle timeout set above it still
     /// wins).
-    static let firstAnswerCapSeconds = 600
+    static let firstAnswerCapSeconds = 1800
 
     /// [FIX-261029-08] How long to wait for the FIRST event of an answer to a
     /// request of `promptTokens`: the response idle timeout, or 1.2 s per

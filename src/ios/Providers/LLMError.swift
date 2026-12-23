@@ -299,3 +299,110 @@ struct RateLimitInfo: Sendable, Equatable {
     }
 }
 // END RateLimitInfo
+
+// BEGIN MaxTokensDowngrade
+/// A provider refusing the request because `max_tokens` (or its
+/// `max_completion_tokens` / `max_output_tokens` spellings) is over what the
+/// model accepts: HTTP 400 naming the field and saying it is invalid / too
+/// large / over a stated limit. The defaults now ask for 128K, so this is
+/// the safety net that makes asking big safe: the caller steps the value
+/// down (the limit the message states when it states one, else half) and
+/// re-sends on the same model, at most `maxSteps` times, instead of
+/// failing or falling back. Pure text logic, mirrored by Android
+/// `MaxTokensDowngrade` (LLMError.kt); the 429 ladder is a different error
+/// family (`rateLimited`) and never reaches here.
+enum MaxTokensDowngrade {
+    /// Step-downs allowed per model before the error surfaces as before.
+    static let maxSteps = 4
+    /// Never step below this: a smaller budget cannot hold a useful reply,
+    /// and a rejection at this size is about something else.
+    static let minTokens = 256
+
+    private static let fieldNames = [
+        "max_tokens", "max_completion_tokens", "max_output_tokens",
+        "maxoutputtokens", "max output tokens", "max tokens",
+    ]
+    private static let rejectionPhrases = [
+        "invalid", "too large", "too big", "too high", "exceed", "at most",
+        "greater than", "maximum allowed", "must be less",
+        "less than or equal", "out of range", "valid range", "range of",
+    ]
+
+    /// Whether `message` is this rejection. A known HTTP status other than
+    /// 400 rules it out; so does an explicit status marker in the text
+    /// (`[401]`, `HTTP 403`, `error 404`) — providers that lose the status
+    /// (Anthropic's detail-only message) still match on the wording.
+    static func isRejection(message: String, statusCode: Int? = nil) -> Bool {
+        if let statusCode, statusCode != 400 { return false }
+        let text = message.lowercased()
+        // "Unsupported parameter: 'max_tokens' is not supported ... Use
+        // 'max_completion_tokens' instead" is about the parameter NAME;
+        // sending a smaller number under the same name changes nothing.
+        if text.contains("not supported"), text.contains("instead") { return false }
+        if let marked = markedStatus(in: text), marked != 400 { return false }
+        guard fieldNames.contains(where: { text.contains($0) }) else { return false }
+        return rejectionPhrases.contains(where: { text.contains($0) })
+    }
+
+    /// The next value to send after this rejection, or nil when the message
+    /// is not one / `current` is already at the floor. The limit stated in
+    /// the message wins when it is usable (below `current`, at or above
+    /// the floor); otherwise half of `current`.
+    static func nextTokens(message: String, current: Int, statusCode: Int? = nil) -> Int? {
+        guard current > minTokens, isRejection(message: message, statusCode: statusCode) else { return nil }
+        if let stated = statedLimit(message: message, current: current) { return stated }
+        let halved = max(minTokens, current / 2)
+        return halved < current ? halved : nil
+    }
+
+    /// The output limit the message states ("at most 16384", "<= 8192",
+    /// "128000 > 64000", "valid range [1, 8192]"), when one is stated and
+    /// usable. The largest candidate below `current` wins: anchored
+    /// patterns only, so a stray number elsewhere in the prose (a context
+    /// window, a request id) is not mistaken for the limit.
+    static func statedLimit(message: String, current: Int) -> Int? {
+        let text = cleanNumbers(message.lowercased())
+        let patterns = [
+            #"at most (\d+)"#,
+            #"no more than (\d+)"#,
+            #"less than or equal to (\d+)"#,
+            #"(?:<=|≤)\s*(\d+)"#,
+            #"(?:maximum|max|limit)(?: allowed)?(?: value| number of output tokens)? (?:is|of|:|=) (\d+)"#,
+            #"up to (\d+) (?:output |completion )?tokens"#,
+            #"\d+ > (\d+)"#,
+            #"\[\s*\d+\s*,\s*(\d+)\s*\]"#,
+        ]
+        var best: Int? = nil
+        for pattern in patterns {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(text.startIndex..., in: text)
+            for match in re.matches(in: text, range: range) {
+                guard match.numberOfRanges > 1,
+                      let r = Range(match.range(at: 1), in: text),
+                      let n = Int(text[r]), n >= minTokens, n < current else { continue }
+                if best == nil || n > best! { best = n }
+            }
+        }
+        return best
+    }
+
+    /// An explicit HTTP status the message itself carries, anchored to a
+    /// marker (`[400]`, `http 400`, `error 400`, `status code: 400`) so a
+    /// bare number in prose never counts.
+    private static func markedStatus(in text: String) -> Int? {
+        let pattern = #"(?:\[|http |error |status(?: code)?:? )([1-5]\d\d)\b"#
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let match = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1,
+              let r = Range(match.range(at: 1), in: text) else { return nil }
+        return Int(text[r])
+    }
+
+    /// "16,384" -> "16384", so the number patterns read grouped digits.
+    private static func cleanNumbers(_ text: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: #"(?<=\d),(?=\d{3}\b)"#) else { return text }
+        return re.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+    }
+}
+// END MaxTokensDowngrade
