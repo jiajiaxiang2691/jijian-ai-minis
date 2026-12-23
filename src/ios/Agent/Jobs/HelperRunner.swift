@@ -408,7 +408,7 @@ extension AIChatViewModel {
             + "Stop investigating now and spend what is left on finishing: if the task asked you to write a file or produce an artifact, do it in the next round, then write your final answer. "
             + "Remember the final message must contain the complete deliverable itself, not a pointer to it."
     }
-    static let helperMaxPerAssistantTurn = 3
+    static let helperMaxPerAssistantTurn = 8
     /// [T-sub-agents-queue] Marker put into a queued delegation's args so the
     /// re-entry knows the per-turn allowance has already been served.
     static let queuedReentryKey = "__from_queue"
