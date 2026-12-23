@@ -18,8 +18,8 @@ import kotlin.coroutines.resume
  * parent, by [com.openminis.app.agent.jobs.AgentJobRegistry.MAX_CONCURRENT_CHILD_JOBS_PER_PARENT].
  */
 object SessionConcurrencyManager {
-    /** [T-new-limits] Agent loop sessions running at once, global (was 5). */
-    const val MAX_CONCURRENT = 6
+    /** [T-new-limits] Agent loop sessions running at once, global (12). */
+    const val MAX_CONCURRENT = 12
 
     /**
      * [T-loadtest-limits] The cap admission actually uses: [MAX_CONCURRENT],
