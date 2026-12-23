@@ -15,7 +15,7 @@ final class AnthropicAgentProvider: AgentProvider {
 
     var name: String { provider.name }
     var model: LLMModel { provider.model }
-    var defaultMaxTokens: Int { 64_000 }
+    var defaultMaxTokens: Int { 128_000 }
 
     /// Max transparent retries when OPENING the stream fails with a transient
     /// network error. 2 retries = up to 3 total attempts, with 1s + 2s backoff.

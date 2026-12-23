@@ -635,13 +635,13 @@ private final class TokenBoxRegistry: @unchecked Sendable {
 /// endpoints (e.g. Volcengine Ark `ark-code-latest`) can take 120-220 s to
 /// produce their first byte, and long tool-input generation can idle an SSE
 /// stream too.
-let anthropicRequestIdleTimeout: TimeInterval = 600
+let anthropicRequestIdleTimeout: TimeInterval = 1800
 
 /// Session for the inner, real network request made by our Anthropic
 /// URLProtocols (OAuth / eager-streaming / dual-auth).
 ///
 /// [T-anthropic-inner-session-timeout] The outer HTTPClient sessions set
-/// `timeoutIntervalForRequest = 600`, but that value never reaches the wire:
+/// `timeoutIntervalForRequest = 1800`, but that value never reaches the wire:
 /// each URLProtocol re-issues the request on its OWN session, and a
 /// `.default` configuration there means 60 s. SwiftAnthropic never sets
 /// `URLRequest.timeoutInterval`, so the copied request carries the 60 s
