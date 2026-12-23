@@ -53,7 +53,7 @@ final class OpenAIAgentProvider: AgentProvider {
 
     var name: String { provider.name }
     var model: LLMModel { provider.model }
-    var defaultMaxTokens: Int { provider.usesChatCompletionsAPI ? 16_384 : 32_768 }
+    var defaultMaxTokens: Int { 128_000 }
 
     /// [T-sse-idle-timeout] The provider's own setting, on both API paths.
     /// [FIX-261029-08] The Responses path used to be fixed at 120 s, so a

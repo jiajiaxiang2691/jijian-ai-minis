@@ -28,7 +28,7 @@ private func resolvedAPIBase(_ base: String, appendV1: Bool) -> String {
 /// URLSession with a long read timeout for SSE streaming.
 /// URLSession.shared uses a 60-second timeoutIntervalForRequest which can kill
 /// long-running streams (e.g. large file_write generation). This session gives
-/// the server 10 minutes of idle time before timing out.
+/// the server 30 minutes of idle time before timing out.
 ///
 /// [T-ios-stream-connection-reuse] Used by the NON-STREAMING calls only
 /// (image generation, model listing, image download). Those complete inside a
@@ -43,7 +43,7 @@ private func resolvedAPIBase(_ base: String, appendV1: Bool) -> String {
 private func sharedSession(tag: String) -> URLSession {
     NetworkSessionFactory.session("openai-shared", tag: tag, make: {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 600  // 10 minutes
+        config.timeoutIntervalForRequest = 1800  // 30 minutes
         return config
     }, onCreate: { session in
         // Evict this session's pooled (possibly stale) connections on network
@@ -71,7 +71,7 @@ private func sharedSession(tag: String) -> URLSession {
 /// session that lives for exactly one stream has nothing to evict.
 private func makeStreamingSession(tag: String) -> URLSession {
     let config = URLSessionConfiguration.default
-    config.timeoutIntervalForRequest = 600  // 10 minutes — matches the shared session
+    config.timeoutIntervalForRequest = 1800  // 30 minutes — matches the shared session
     // One stream per session, so there is no second connection to pool.
     config.httpMaximumConnectionsPerHost = 1
     // [T-net-ios-phase3] Route per Settings > Network (unchanged when direct).
@@ -1272,7 +1272,7 @@ final class OpenAIProvider: LLMProvider {
         #endif
 
         // [T-sse-idle-timeout] A provider whose response idle timeout is set
-        // above the session's 600 s needs the transport to wait as long, or
+        // above the session's 1800 s needs the transport to wait as long, or
         // URLSession ends the stream first. Both API paths (FIX-261029-08);
         // a provider with no setting (the default) is not touched.
         if let longer = ResponseIdleTimeoutSetting.requestTimeout(
@@ -1927,7 +1927,7 @@ final class OpenAIProvider: LLMProvider {
 
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = 600
+        request.timeoutInterval = 1800
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let token = try await getToken()
         applyKeyAuth(&request, token: token)
@@ -2005,13 +2005,13 @@ final class OpenAIProvider: LLMProvider {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        // [T-image-gen-timeout] 600s, not 120s. URLRequest.timeoutInterval
+        // [T-image-gen-timeout] 1800s, not 120s. URLRequest.timeoutInterval
         // OVERRIDES the session's timeoutIntervalForRequest, so even though
-        // this call now runs on streamingSession (600s), a per-request 120s
+        // this call now runs on streamingSession (1800s), a per-request 120s
         // ceiling would still abort gpt-image-2 renders that cross ~120s
         // with NSURLErrorTimedOut. Observed: a 120.1s render failed while
         // a 115s one succeeded on the same model. Match the session budget.
-        request.timeoutInterval = 600
+        request.timeoutInterval = 1800
 
         let token = try await getToken()
         applyKeyAuth(&request, token: token)
@@ -2205,10 +2205,10 @@ final class OpenAIProvider: LLMProvider {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        // [T-image-gen-timeout] 600s — see generateImage above. Per-request
+        // [T-image-gen-timeout] 1800s — see generateImage above. Per-request
         // timeoutInterval overrides the session budget, so /images/edits
         // needs the same bump or long edits still abort at 120s.
-        request.timeoutInterval = 600
+        request.timeoutInterval = 1800
 
         let token = try await getToken()
         applyKeyAuth(&request, token: token)
@@ -2495,7 +2495,7 @@ final class OpenAIProvider: LLMProvider {
         var request = URLRequest(url: Self.codexImagesEndpointURL)
         request.httpMethod = "POST"
         // [T-image-gen-timeout] Renders routinely take 70-120 s.
-        request.timeoutInterval = 600
+        request.timeoutInterval = 1800
         for (k, v) in Self.codexImagesEndpointHeaders(token: token, accountId: codexAccountId) {
             request.setValue(v, forHTTPHeaderField: k)
         }
