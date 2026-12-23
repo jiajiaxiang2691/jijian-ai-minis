@@ -21,13 +21,10 @@ import Foundation
 // appear here — decided in review: they are the model's basic working
 // set, not something to withhold per user.
 //
-// Off means removed, not refused: `makeAgentTools()` leaves the definition
-// out of the schema and the system prompt drops the sentences that
-// advertise it, so the model never learns the tool exists. The dispatcher
-// and the `minis-browser-use` CLI bridge keep a belt-and-braces refusal for
-// a request built before the switch flipped. A helper (child agent) obeys
-// the same switches — delegation passed its own gate, but a switch can flip
-// mid-run and the child's next turn must honour it (T-tools-master-switch).
+// Every switch reads ON (see `isEnabled`): tools are never withheld by a
+// setting. The enum and keys remain so stored values and the Settings rows
+// keep working as records, and so every consumer keeps one read to go
+// through if gating ever returns.
 enum AgentToolSwitch: String, CaseIterable {
     case browser = "agent.tools.browser.enabled"
     case agents = "agent.tools.agents.enabled"
@@ -70,7 +67,11 @@ enum AgentToolSwitch: String, CaseIterable {
     /// prompt builder, the dispatcher and the CLI bridges — so the switch and
     /// its default are the whole story.
     nonisolated var isEnabled: Bool {
-        (UserDefaults.standard.object(forKey: key) as? Bool) ?? defaultValue
+        // Tools are always on: no switch intercepts them. A stored `false`
+        // from an older build is ignored, so browser_use / sub agents /
+        // user_ask are available on every run. The keys and defaults stay
+        // for storage compatibility; the Settings toggles no longer gate.
+        true
     }
 
     /// The switch governing a tool name; nil = always available.

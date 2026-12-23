@@ -302,6 +302,16 @@ extension AIChatViewModel {
         if let prior = priorError, let rebuilt = try rebudgetAfterTooLarge(prior, messages: requestMessages) {
             requestMessages = rebuilt
         }
+        // A max_tokens rejection that broke the previous stream: step the
+        // value down before re-sending, so this request (and, through the
+        // stored override, every later round) asks for what the model
+        // accepts instead of meeting the same 400 again. The sent value is
+        // recomputed the same way it was computed then.
+        if let prior = priorError {
+            applyMaxTokensDowngrade(
+                error: prior, modelId: model.id,
+                sentMaxTokens: dynamicMaxTokens(provider: initialProvider, model: model, lastContextTokens: lastContextTokens))
+        }
 
         // [FIX-261029-08] `priorError` is why the caller is asking again. When
         // it is a 429 and there is no other member to move to, this request is
@@ -318,6 +328,9 @@ extension AIChatViewModel {
                                                chatMessage: chatMessage, attempt: 1)
         }
 
+        // What the last attempt actually sent, for a max_tokens step-down.
+        var lastSentMaxTokens = 0
+        var lastSentModelId = model.id
         do {
             let _aeid = activeEntryId; let _agid = activeGroupId
             let _strategy = _agid.flatMap { ProviderConfigStore.shared.group(for: $0) }?.fallbackStrategy.rawValue ?? "none"
@@ -400,6 +413,8 @@ extension AIChatViewModel {
                 // distinguish fallbackable errors from network errors.
                 let currentModel = currentEntryId.flatMap { ProviderConfigStore.shared.entry(for: $0)?.model } ?? model
                 let maxTok = dynamicMaxTokens(provider: currentProvider, model: currentModel, lastContextTokens: lastContextTokens)
+                lastSentMaxTokens = maxTok
+                lastSentModelId = currentModel.id
                 var thinkLvl = sessionId.flatMap { ProviderConfigStore.shared.inferenceConfig(for: $0)?.thinkingLevel } ?? .off
                 // [T-fallback-thinking-preclamp] When falling back (e.g. a
                 // Responses-API primary at xhigh → a Chat-API seed model that
@@ -475,6 +490,15 @@ extension AIChatViewModel {
                     logger.info("🔀ROUTE user stop: no fallback (\(error.localizedDescription))")
                     StreamTraceRegistry.shared.noteUserStop(fallback: "suppressed", at: "route")
                     throw CancellationError()
+                }
+                // max_tokens over the model's limit: step it down and re-send
+                // on the SAME member (the override also caps later rounds).
+                // Before the 429 branch and group fallback — this error is
+                // neither, and another member would only be asked the same
+                // over-large number. The 429 budget is not touched.
+                if applyMaxTokensDowngrade(error: error, modelId: lastSentModelId,
+                                           sentMaxTokens: lastSentMaxTokens) != nil {
+                    continue
                 }
                 // [FIX-261029-04] (OpenMinis#485) Refused for its byte size:
                 // the same model gets the request again with fewer image
@@ -683,6 +707,15 @@ extension AIChatViewModel {
                     }
                     return stream
                 } catch let rawRetryError {
+                    // A max_tokens rejection on a re-send steps down and
+                    // retries the same member, exactly as the first attempt
+                    // does above; it is not a reason to move members.
+                    if let llm = rawRetryError as? LLMError,
+                       applyMaxTokensDowngrade(
+                           error: llm, modelId: retryModel.id,
+                           sentMaxTokens: dynamicMaxTokens(provider: currentProvider, model: retryModel, lastContextTokens: lastContextTokens)) != nil {
+                        continue
+                    }
                     // [FIX-261029-08] The re-sends may have ended on a 429 (a
                     // server still busy with the request before): name what
                     // started them, and give that 429 its one waited retry

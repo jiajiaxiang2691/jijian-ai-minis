@@ -317,10 +317,10 @@ extension AIChatViewModel {
     /// whole context budget. The final effective limit is
     /// min(globalMaxTokensCeiling, contextWindow - used, modelMaxTokens).
     ///
-    /// Raised 64K → 128K: newer models (and the number-budget thinking tiers
-    /// whose budget is carved out of max_tokens — Anthropic legacy high/xhigh/
-    /// max, Qwen) were being clipped at 64K, squeezing high-effort thinking.
-    static let globalMaxTokensCeiling: Int = 128_000
+    /// Raised 64K → 128K → 1M: the request budget is pulled all the way up;
+    /// a provider that rejects an over-large max_tokens gets the automatic
+    /// step-down retry (MaxTokensDowngrade), so asking big is safe.
+    static let globalMaxTokensCeiling: Int = 1_000_000
 
     /// Compute max output tokens that fits within the remaining context window.
     /// Returns `min(provider.defaultMaxTokens, contextWindow - inputTokens)`, floored at 1024.
@@ -339,10 +339,13 @@ extension AIChatViewModel {
         // Fall back to provider.defaultMaxTokens only when neither the API nor the user
         // gave us a model-specific cap.
         //
-        // Then clamp by the global ceiling so a model claiming 200K output never
-        // actually causes us to request 200K.
+        // Then clamp by the global ceiling (1M) and by any step-down a
+        // provider rejection already forced for this model.
         let modelOrProvider = model.maxOutputTokens ?? provider.defaultMaxTokens
-        let upperBound = min(Self.globalMaxTokensCeiling, modelOrProvider)
+        // A step-down a provider rejection forced for this model caps every
+        // later request too (applyMaxTokensDowngrade), not just the retry.
+        let downgradeCap = maxTokensDowngradeOverrides[model.id] ?? Int.max
+        let upperBound = min(Self.globalMaxTokensCeiling, modelOrProvider, downgradeCap)
 
         let contextWindow = effectiveContextWindow(for: model)
         guard contextWindow > 0 else { return upperBound }
@@ -388,4 +391,23 @@ extension AIChatViewModel {
         return result
     }
 
+    /// Record a max_tokens step-down for `modelId` when `error` is the
+    /// provider rejecting the sent value as over its limit
+    /// (MaxTokensDowngrade), and return the value to re-send with. Nil when
+    /// the error is anything else — including a 429, whose retry budget is
+    /// separate — or when this model has used its step-downs. The override
+    /// is stored on the view model, so dynamicMaxTokens applies it to the
+    /// retry AND to every later round of this session.
+    @discardableResult
+    func applyMaxTokensDowngrade(error: LLMError, modelId: String, sentMaxTokens: Int) -> Int? {
+        guard case .providerError(let message) = error else { return nil }
+        let steps = maxTokensDowngradeSteps[modelId] ?? 0
+        guard steps < MaxTokensDowngrade.maxSteps,
+              let next = MaxTokensDowngrade.nextTokens(message: message, current: sentMaxTokens)
+        else { return nil }
+        maxTokensDowngradeOverrides[modelId] = next
+        maxTokensDowngradeSteps[modelId] = steps + 1
+        logger.warning("📐 max_tokens rejected for \(modelId) at \(sentMaxTokens); stepping down to \(next) (step \(steps + 1)/\(MaxTokensDowngrade.maxSteps)): \(message.prefix(200))")
+        return next
+    }
 }

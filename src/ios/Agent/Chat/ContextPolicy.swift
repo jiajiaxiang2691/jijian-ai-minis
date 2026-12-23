@@ -2,12 +2,15 @@ import Foundation
 
 /// Determines offload / compact / exhausted thresholds based on model context window size.
 ///
-/// Tiers:
-/// - **< 32K**: No auto-offload, no auto-compact. Prompt "start new / clear" when full.
-/// - **32K–64K**: Auto-offload when remaining ≤ 10K. No auto-compact (user can manually).
-///   Prompt "start new / clear" when exhausted.
-/// - **64K–128K**: Auto-offload when remaining ≤ 20K. Auto-compact when remaining ≤ 10K.
-/// - **≥ 128K**: Auto-offload when remaining ≤ 40K. Auto-compact when remaining ≤ 20K.
+/// Tiers (thresholds pulled up: compact at 95% of the window, offload at
+/// 90%, whichever of the percentage and the old fixed headroom is later):
+/// - **< 32K**: No auto-offload, no auto-compact (a summary does not fit).
+///   Prompt "start new / clear" when full.
+/// - **32K–64K**: Auto-offload at max(window − 10K, 90%). Auto-compact at 95%.
+/// - **64K–128K**: Auto-offload at max(window − 20K, 90%). Auto-compact at
+///   max(window − 10K, 95%).
+/// - **≥ 128K**: Auto-offload at max(window − 40K, 90%). Auto-compact at
+///   max(window − 20K, 95%).
 struct ContextPolicy {
     /// Tokens used must exceed this to trigger auto-offload. 0 = offload disabled.
     let offloadThreshold: Int
@@ -36,43 +39,48 @@ struct ContextPolicy {
     /// gets proportional thresholds and always keeps auto-compact available.
     init(contextWindow: Int, isUserCap: Bool = false) {
         if isUserCap {
-            // Proportional: compact at 85%, offload at 70%, settle back to 55%.
+            // Proportional: compact at 95%, offload at 90%, settle back to 70%.
             // Percentages (not fixed subtractions) keep the headroom sane across
             // the whole 32K…1M slider ladder — at 32K a 20K subtraction would
             // leave a threshold below the floor, and at 1M it would be noise.
-            offloadThreshold = Int(Double(contextWindow) * 0.70)
-            offloadTarget = Int(Double(contextWindow) * 0.55)
-            compactThreshold = Int(Double(contextWindow) * 0.85)
+            offloadThreshold = Int(Double(contextWindow) * 0.90)
+            offloadTarget = Int(Double(contextWindow) * 0.70)
+            compactThreshold = Int(Double(contextWindow) * 0.95)
             exhaustedOnly = false
             manualCompactAllowed = true
             return
         }
         if contextWindow < 32_000 {
-            // < 32K: no offload, no compact
+            // < 32K: no offload, no compact — a summary does not fit.
             offloadThreshold = 0
             offloadTarget = 0
             compactThreshold = 0
             exhaustedOnly = true
             manualCompactAllowed = false
         } else if contextWindow < 64_000 {
-            // 32K–64K: offload when remaining ≤ 10K, no auto-compact
-            offloadThreshold = contextWindow - 10_000
+            // 32K–64K: auto-compact now on, at 95%; offload at the later of
+            // the old remaining-≤10K line and 90%. exhaustedOnly must go
+            // false with it, or check() would report .exhausted in the
+            // offload zone before the compact line is reached.
+            offloadThreshold = max(contextWindow - 10_000, Int(Double(contextWindow) * 0.90))
             offloadTarget = contextWindow - 15_000
-            compactThreshold = 0
-            exhaustedOnly = true
+            compactThreshold = Int(Double(contextWindow) * 0.95)
+            exhaustedOnly = false
             manualCompactAllowed = true
         } else if contextWindow < 128_000 {
-            // 64K–128K: offload when remaining ≤ 20K, compact when remaining ≤ 10K
-            offloadThreshold = contextWindow - 20_000
+            // 64K–128K: offload / compact at the later of the old fixed
+            // headroom line and 90% / 95% of the window.
+            offloadThreshold = max(contextWindow - 20_000, Int(Double(contextWindow) * 0.90))
             offloadTarget = contextWindow - 30_000
-            compactThreshold = contextWindow - 10_000
+            compactThreshold = max(contextWindow - 10_000, Int(Double(contextWindow) * 0.95))
             exhaustedOnly = false
             manualCompactAllowed = true
         } else {
-            // ≥ 128K: offload when remaining ≤ 40K, compact when remaining ≤ 20K
-            offloadThreshold = contextWindow - 40_000
+            // ≥ 128K: same max() rule; at 1M the old fixed lines (960K/980K)
+            // are already past 90%/95%, so they stay.
+            offloadThreshold = max(contextWindow - 40_000, Int(Double(contextWindow) * 0.90))
             offloadTarget = contextWindow - 60_000
-            compactThreshold = contextWindow - 20_000
+            compactThreshold = max(contextWindow - 20_000, Int(Double(contextWindow) * 0.95))
             exhaustedOnly = false
             manualCompactAllowed = true
         }

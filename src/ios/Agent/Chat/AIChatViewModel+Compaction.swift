@@ -310,7 +310,8 @@ extension AIChatViewModel {
         guard window > 0 else { return nil }
         ensureContextFixedTokens()
         let fixed = ContextTrimPlanner.calibratedFixed(contextFixedTokens, ratio: contextCalibrationRatio(for: entry.model.id))
-        let maxOutput = min(Self.globalMaxTokensCeiling, entry.model.maxOutputTokens ?? contextProviderMaxOutput)
+        let maxOutput = min(Self.globalMaxTokensCeiling, entry.model.maxOutputTokens ?? contextProviderMaxOutput,
+                            maxTokensDowngradeOverrides[entry.model.id] ?? Int.max)
         return ContextTrimPlanner.watermarks(window: window, fixed: fixed, maxOutput: maxOutput)
     }
 

@@ -413,28 +413,28 @@ final class KeepScreenAwakeController {
 /// [T-limits-per-parent] Every concurrency cap of the agent runtime, in one
 /// place. The same numbers ship on Android.
 ///
-///   - `sessionSlots` (6): agent loops of conversations running at once,
+///   - `sessionSlots` (12): agent loops of conversations running at once,
 ///     across the app, counted per session (SessionConcurrencyManager). A sub
 ///     agent run - a delegate_task child or a scheduled child-of-current - does
 ///     NOT take one: a parent waiting on its own sub agents already holds one,
 ///     and routing the children through the same pool could leave every parent
 ///     waiting behind its own children.
-///   - `childJobsPerParent` (3): sub agents running at once PER PARENT
-///     conversation (AgentJobRegistry). Each parent has its own 3; parents do
+///   - `childJobsPerParent` (8): sub agents running at once PER PARENT
+///     conversation (AgentJobRegistry). Each parent has its own 8; parents do
 ///     not compete for them.
-///   - `queuedDelegationsPerParent` (10): delegations waiting for one of those
+///   - `queuedDelegationsPerParent` (30): delegations waiting for one of those
 ///     slots, per parent. Past it a delegation is refused, and told it was NOT
 ///     queued.
-///   - `toolsPerTurn` (10): tool calls one turn runs in parallel.
+///   - `toolsPerTurn` (20): tool calls one turn runs in parallel.
 ///
-/// Worst case these allow: 6 parents x 3 sub agents + the 6 parents = 24 agent
+/// Worst case these allow: 12 parents x 8 sub agents + the 12 parents = 108 agent
 /// loops at once, with no shell concurrency cap on iOS. Raise any of them with
 /// that in mind.
 enum ConcurrencyLimits {
-    static let shippingSessionSlots = 6
-    static let shippingChildJobsPerParent = 3
-    static let shippingQueuedDelegationsPerParent = 10
-    static let shippingToolsPerTurn = 10
+    static let shippingSessionSlots = 12
+    static let shippingChildJobsPerParent = 8
+    static let shippingQueuedDelegationsPerParent = 30
+    static let shippingToolsPerTurn = 20
 
     #if DEBUG
     static var sessionSlots: Int { LoadTestLimits.sessionSlots ?? shippingSessionSlots }
@@ -455,13 +455,13 @@ enum ConcurrencyLimits {
 /// value. In memory only: a relaunch restores the defaults. Release builds
 /// compile none of this; their limits are the plain constants.
 enum LoadTestLimits {
-    /// ConcurrencyLimits.sessionSlots (shipping: 6).
+    /// ConcurrencyLimits.sessionSlots (shipping: 12).
     nonisolated(unsafe) static var sessionSlots: Int?
-    /// ConcurrencyLimits.childJobsPerParent (shipping: 3 per parent).
+    /// ConcurrencyLimits.childJobsPerParent (shipping: 8 per parent).
     nonisolated(unsafe) static var childJobs: Int?
-    /// ConcurrencyLimits.queuedDelegationsPerParent (shipping: 10 per parent).
+    /// ConcurrencyLimits.queuedDelegationsPerParent (shipping: 30 per parent).
     nonisolated(unsafe) static var queuedDelegations: Int?
-    /// ConcurrencyLimits.toolsPerTurn (shipping: 10).
+    /// ConcurrencyLimits.toolsPerTurn (shipping: 20).
     nonisolated(unsafe) static var toolsPerTurn: Int?
 }
 #endif

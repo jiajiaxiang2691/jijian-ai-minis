@@ -192,10 +192,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// finalizes as resumable — see runAgentLoop's tail — so the user gets
     /// an inline explanation + Resume affordance rather than an unbounded
     /// runaway. Mirrors Android ChatViewModel.MAX_AGENT_TURNS.
-    /// [FEAT-261020-17] 200 -> 500 on all three platforms. The single source
+    /// [FEAT-261020-17] 200 -> 500, then 500 -> 2000 (request limits raised
+    /// across the board). The single source
     /// for the cap: sub-agent helpers and scheduled jobs use the same number
     /// (HelperRunner.helperMaxTurns), and the stop message prints it.
-    static let maxAgentTurns = 500
+    static let maxAgentTurns = 2000
     /// [T-chat-auto-compact-inloop] Max in-loop auto-compactions per single
     /// user turn. Beyond this the loop stops as exhausted rather than
     /// compacting endlessly (which would defeat the maxAgentTurns backstop).
@@ -815,7 +816,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// [T-ctx-trim-ladder] The live provider's default output cap, for the
     /// output reserve of the watermarks. Set by the agent loop like the flag
     /// above; 16K until a provider has been seen.
-    var contextProviderMaxOutput = 16_384
+    var contextProviderMaxOutput = 128_000
     /// [T-ctx-trim-ladder] The frozen trim plan: cut-off keys re-applied to
     /// every measurement and request until the next re-plan, so the request
     /// prefix (and the provider's prompt cache) stays stable. In memory only.
@@ -1483,6 +1484,16 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     /// Accumulates reasons for provider fallbacks within a single attempt, consumed by runAgentLoop to insert info blocks.
     var fallbackReasons: [(model: String, instance: String, reason: String)] = []
+
+    /// Per-model max_tokens step-down after a provider rejected the asked
+    /// value as over its limit (MaxTokensDowngrade): the value to cap at,
+    /// and how many step-downs this model has used (at most
+    /// MaxTokensDowngrade.maxSteps). Read by dynamicMaxTokens, so the
+    /// lowered value also governs the NEXT agent-loop round instead of
+    /// re-asking the rejected number every round. In memory only, keyed by
+    /// model id; the 429 retry budget is separate and untouched.
+    var maxTokensDowngradeOverrides: [String: Int] = [:]
+    var maxTokensDowngradeSteps: [String: Int] = [:]
 
     /// [T-provider-live-check] Model and provider each agent provider object
     /// of this conversation was built for, by entry id. Read before every
