@@ -61,6 +61,8 @@ class AnthropicProvider internal constructor(
 
     override val name = "Anthropic"
 
+    override val routingIdentityKey: String get() = "anthropic|$basePath"
+
     /**
      * [T-quota-claude-subscription] The instance this provider serves, set by
      * ProviderFactory for OAuth (Claude subscription) instances only. Every
