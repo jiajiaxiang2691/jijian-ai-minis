@@ -255,6 +255,7 @@ final class DebugJSONRPC: @unchecked Sendable {
             if let v = pick("childJobs") ?? pick("childJobsPerParent") { LoadTestLimits.childJobs = v }
             if let v = pick("queuedDelegations") ?? pick("queuedDelegationsPerParent") { LoadTestLimits.queuedDelegations = v }
             if let v = pick("tools") { LoadTestLimits.toolsPerTurn = v }
+            if let v = pick("totalLoops") ?? pick("totalAgentLoops") { LoadTestLimits.totalAgentLoops = v }
             return await Self.loadTestLimits()
         case "debug.loadtest.sample":
             return await Self.loadTestSample()
@@ -2488,24 +2489,28 @@ final class DebugJSONRPC: @unchecked Sendable {
         [
             "sessions": SessionConcurrencyManager.shared.maxConcurrent,
             "childJobs": AgentJobRegistry.maxChildJobsPerParent,
+            "totalLoops": ConcurrencyLimits.totalAgentLoops,
             "queuedDelegations": AgentJobRegistry.maxQueuedDelegationsPerParent,
             "tools": AIChatViewModel.maxConcurrentTools,
             // [T-limits-per-parent] What each number counts, and the shipping values.
             "scope": [
-                "sessions": "global, per session; sub agent runs are exempt",
+                "sessions": "global, per session; sub agent runs take no slot",
                 "childJobs": "per parent conversation",
+                "totalLoops": "global, top-level + sub agent loops",
                 "queuedDelegations": "per parent conversation",
                 "tools": "per turn",
             ],
             "shipping": [
                 "sessions": ConcurrencyLimits.shippingSessionSlots,
                 "childJobs": ConcurrencyLimits.shippingChildJobsPerParent,
+                "totalLoops": ConcurrencyLimits.shippingTotalAgentLoops,
                 "queuedDelegations": ConcurrencyLimits.shippingQueuedDelegationsPerParent,
                 "tools": ConcurrencyLimits.shippingToolsPerTurn,
             ],
             "overridden": [
                 "sessions": LoadTestLimits.sessionSlots as Any,
                 "childJobs": LoadTestLimits.childJobs as Any,
+                "totalLoops": LoadTestLimits.totalAgentLoops as Any,
                 "queuedDelegations": LoadTestLimits.queuedDelegations as Any,
                 "tools": LoadTestLimits.toolsPerTurn as Any,
             ],
