@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 private let logger = AppLogger(category: "AIChatVM")
@@ -159,7 +160,10 @@ extension AIChatViewModel {
         let fm = FileManager.default
         let stamp = ISO8601DateFormatter().string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
-        let name = "Pasted_\(stamp).txt"
+        // The stamp has one-second resolution: two huge pastes in the same
+        // second used to share this name, so the second overwrote the
+        // first's temp file (and its chip pointed at the wrong text).
+        let name = "Pasted_\(stamp)_\(UUID().uuidString.prefix(8)).txt"
         let url = fm.temporaryDirectory.appendingPathComponent(name)
         do {
             try Data(text.utf8).write(to: url, options: .atomic)
@@ -167,13 +171,24 @@ extension AIChatViewModel {
             logger.error("[PastePlaceholder] failed to write \(name): \(error.localizedDescription)")
             return false
         }
+        defer { try? fm.removeItem(at: url) }
         // Same entry point a Files-app pick uses, so classification, the chip,
-        // upload and deletion all behave identically.
+        // upload and deletion all behave identically. But it reports failure
+        // only as a .failed chip + error banner, so verify a ready chip for
+        // THIS paste actually landed; otherwise return false and the caller
+        // falls back to the placeholder, keeping the original text.
+        let priorIds = Set(attachments.map(\.id))
+        let priorError = errorMessage
         addFileAttachment(from: url)
-        // addFileAttachment copies into the attachment cache; the temp original
-        // is no longer needed.
-        try? fm.removeItem(at: url)
-        return true
+        let added = attachments.filter { !priorIds.contains($0.id) }
+        if added.contains(where: { $0.fileName == name && $0.loadState == .ready }) {
+            return true
+        }
+        logger.error("[PastePlaceholder] attachment for \(name) did not land; falling back to placeholder")
+        let addedIds = Set(added.map(\.id))
+        attachments.removeAll { addedIds.contains($0.id) }
+        errorMessage = priorError
+        return false
     }
 
     /// [T-paste-single-split] Consume a draft's `[Pasted#N]` literals in ONE
@@ -483,7 +498,9 @@ extension AIChatViewModel {
         let fm = FileManager.default
         let dir = attachmentCacheDir
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let ext = sourceURL.pathExtension.isEmpty ? "mov" : sourceURL.pathExtension
+        let rawExt = sourceURL.pathExtension.lowercased()
+            .filter { $0.isLetter || $0.isNumber }
+        let ext = rawExt.isEmpty ? "mov" : String(rawExt.prefix(10))
         let fileName = "video_\(UUID().uuidString.prefix(8)).\(ext)"
         let destURL = dir.appendingPathComponent(fileName)
         do {
@@ -519,7 +536,7 @@ extension AIChatViewModel {
     func addFileAttachment(from sourceURL: URL, originalDate: Date? = nil) {
         let fm = FileManager.default
         let dir = attachmentCacheDir
-        let fileName = sourceURL.lastPathComponent
+        let fileName = Self.sanitizedAttachmentFileName(sourceURL.lastPathComponent)
         let destURL = dir.appendingPathComponent("\(UUID().uuidString.prefix(8))_\(fileName)")
         do {
             // No try? here: a failed createDirectory used to surface only as
@@ -626,9 +643,11 @@ extension AIChatViewModel {
         let dir = attachmentCacheDir
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        // Resolve kind and ensure the filename has a matching extension
-        var resolvedName = fileName
-        let ext = (fileName as NSString).pathExtension.lowercased()
+        // Resolve kind and ensure the filename has a matching extension.
+        // The name comes from outside (Shortcuts): sanitize before it ever
+        // touches a path or the attached-files XML.
+        var resolvedName = Self.sanitizedAttachmentFileName(fileName)
+        let ext = (resolvedName as NSString).pathExtension.lowercased()
         let kind: InputAttachment.Kind
 
         if ["jpg", "jpeg", "png", "gif", "webp", "heic"].contains(ext) {
@@ -639,10 +658,10 @@ extension AIChatViewModel {
             // No recognised extension — sniff magic bytes
             kind = .image
             if ext.isEmpty {
-                resolvedName = "\(fileName).\(detected)"
+                resolvedName = "\(resolvedName).\(detected)"
             } else {
                 // Has an unrecognised extension — replace it
-                let stem = (fileName as NSString).deletingPathExtension
+                let stem = (resolvedName as NSString).deletingPathExtension
                 resolvedName = "\(stem).\(detected)"
             }
         } else {
@@ -711,9 +730,45 @@ extension AIChatViewModel {
                          toOffset: toIndex > fromIndex ? toIndex + 1 : toIndex)
     }
 
+    /// A filename safe to join onto a directory and to embed in the
+    /// `<user-attached-files>` XML: only the last path component survives
+    /// (no `/`, `\\`, or `..` traversal), quotes and XML/path metacharacters
+    /// become `_`, control characters too, and leading dots are stripped so
+    /// the result is never `.`/`..`/hidden. Empty results become
+    /// "attachment". Length is capped (extension kept) so a very long name
+    /// cannot fail the copy with ENAMETOOLONG.
+    static func sanitizedAttachmentFileName(_ name: String) -> String {
+        var base = name
+            .components(separatedBy: CharacterSet(charactersIn: "/\\"))
+            .last ?? ""
+        let forbidden = CharacterSet(charactersIn: "\"'<>&:*?|")
+            .union(.controlCharacters)
+        base = base.unicodeScalars
+            .map { forbidden.contains($0) ? "_" : String($0) }
+            .joined()
+        while base.hasPrefix(".") { base.removeFirst() }
+        base = base.trimmingCharacters(in: .whitespaces)
+        if base.isEmpty { return "attachment" }
+        let maxLength = 180
+        if base.count > maxLength {
+            let ns = base as NSString
+            let ext = ns.pathExtension
+            if !ext.isEmpty, ext.count < maxLength - 1 {
+                let stem = String(ns.deletingPathExtension.prefix(maxLength - ext.count - 1))
+                base = "\(stem).\(ext)"
+            } else {
+                base = String(base.prefix(maxLength))
+            }
+        }
+        return base
+    }
+
     /// Return a unique filename inside `dir` by appending `_1`, `_2`, … when a collision exists.
+    /// The name is sanitized first, so the result is always a single path
+    /// component safe for the uploads dir and the attached-files XML.
     static func uniqueFileName(for name: String, in dir: URL) -> String {
         let fm = FileManager.default
+        let name = sanitizedAttachmentFileName(name)
         if !fm.fileExists(atPath: dir.appendingPathComponent(name).path) { return name }
         let nsName = name as NSString
         let stem = nsName.deletingPathExtension
@@ -738,6 +793,61 @@ extension AIChatViewModel {
         for a in items {
             try? fm.removeItem(at: a.cacheURL)
         }
+    }
+
+    /// Largest image file read whole into memory for inlining. Above this
+    /// the image is downsampled straight from the file (ImageIO thumbnail
+    /// decode) instead: a several-hundred-MB "image" attachment must not
+    /// spike the footprint by its full size on the queue-drain path.
+    static let maxImageBytesReadIntoMemory = 32 * 1024 * 1024
+
+    /// Downsample the image at `url` to at most 2000 px on the long edge
+    /// WITHOUT loading the whole file: ImageIO decodes a thumbnail from
+    /// the file, applying EXIF orientation. JPEG out (quality ladder until
+    /// it fits the per-image budget); nil when the file is not a decodable
+    /// image. Alpha is flattened by the JPEG encode - acceptable for an
+    /// image this large, whose original stays on disk either way.
+    static func downsampledImageData(atFileURL url: URL) -> Data? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2000,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary)
+        else { return nil }
+        let target = rawBytesForBase64Budget(kPerImageMaxBytes)
+        var encoded: Data?
+        for quality in [0.85, 0.7, 0.55, 0.4] {
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(
+                out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+            let props: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: quality
+            ]
+            CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            encoded = out as Data
+            if let encoded, encoded.count <= target { break }
+        }
+        return encoded
+    }
+
+    /// Image bytes for inlining, honouring `maxImageBytesReadIntoMemory`:
+    /// small files read whole (original bytes preserved), large ones are
+    /// downsampled from disk. `fileSize` is the caller's stat result, so
+    /// the decision never needs the bytes first. Nil = could not produce
+    /// bytes; the caller keeps the on-disk copy and says so.
+    static func inlineImageData(atFileURL url: URL, fileSize: Int) -> Data? {
+        // A caller whose stat failed passes 0; stat again rather than
+        // trusting that as "small".
+        let size = fileSize > 0 ? fileSize
+            : ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int) ?? 0
+        if size > maxImageBytesReadIntoMemory {
+            return downsampledImageData(atFileURL: url)
+        }
+        return try? Data(contentsOf: url)
     }
 
     /// Process a list of InputAttachments: copy files to uploadsDir, build AttachmentMeta list,
@@ -799,9 +909,13 @@ extension AIChatViewModel {
 
             // [T-ios-attachment-oom-bg-kill] Only IMAGES need bytes in memory
             // (resize/inline). Non-image attachments are already persisted above.
+            // A huge image is downsampled from the file instead of read
+            // whole (inlineImageData); if even that fails, the model gets a
+            // placeholder naming the on-disk copy rather than silence.
             guard attachment.kind == .image else { continue }
-            guard let data = try? Data(contentsOf: attachment.cacheURL) else {
-                logger.error("📎[QUEUE-DRAIN]   image load failed (kept on disk) \(attachment.cacheURL.path)")
+            guard let data = Self.inlineImageData(atFileURL: attachment.cacheURL, fileSize: fileSize) else {
+                logger.error("📎[QUEUE-DRAIN]   image load failed (kept on disk) \(attachment.cacheURL.path) size=\(fileSize)")
+                parts.append(.text("[image not inlined: \(fileSize) bytes could not be decoded for the model — original: \(linuxPath), use read_image to view it]"))
                 continue
             }
 

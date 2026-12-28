@@ -390,8 +390,11 @@ extension AIChatViewModel {
                 // them into RAM. Images are small (camera/screenshot/photo), so
                 // loading them here is bounded and safe.
                 guard attachment.kind == .image else { continue }
-                guard let data = try? Data(contentsOf: attachment.cacheURL) else {
-                    logger.error("📎[SEND-ASYNC]   image load failed (kept on disk) \(attachment.cacheURL.path)")
+                // Same memory cap as the queue-drain path: a huge image is
+                // downsampled from the file, never read whole.
+                guard let data = Self.inlineImageData(atFileURL: attachment.cacheURL, fileSize: fileSize) else {
+                    logger.error("📎[SEND-ASYNC]   image load failed (kept on disk) \(attachment.cacheURL.path) size=\(fileSize)")
+                    userParts.append(.text("[image not inlined: \(fileSize) bytes could not be decoded for the model — original: \(linuxPath), use read_image to view it]"))
                     continue
                 }
 
@@ -1229,9 +1232,10 @@ extension AIChatViewModel {
     /// (send / retry / resume / retry-from-message) passes before running.
     ///
     /// A sub agent run (`helperConfig != nil`: a delegate_task child or a
-    /// scheduled child-of-current) is exempt - it never takes one of the
-    /// session slots and never waits; its own per-parent cap is enforced by
-    /// AgentJobRegistry before it starts. Everyone else waits for a slot.
+    /// scheduled child-of-current) is exempt from the session slots - it
+    /// never takes one and never waits here; its per-parent cap and the
+    /// global total gate are enforced by AgentJobRegistry before it starts.
+    /// Everyone else waits for a slot and for total-gate capacity.
     ///
     /// Returns the lease to hand back with `SessionConcurrencyManager.release`
     /// (callers `defer` it right after), or nil when the wait was cancelled -
@@ -1240,7 +1244,7 @@ extension AIChatViewModel {
     func acquireSessionSlot(_ sid: String) async -> SessionSlotLease? {
         let concurrency = SessionConcurrencyManager.shared
         let exempt = helperConfig != nil
-        self.isSuspended = !exempt && concurrency.runningSessions.count >= concurrency.maxConcurrent
+        self.isSuspended = !exempt && !concurrency.hasCapacityForNewLoop
         do {
             let lease = try await concurrency.acquire(sessionId: sid, exempt: exempt)
             self.isSuspended = false

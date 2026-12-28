@@ -64,6 +64,19 @@ extension AIChatViewModel {
         // [T-provider-live-check] The entry `currentProvider` was built for,
         // so each attempt can ask whether its provider instance still exists.
         var checkedEntryId = entryId
+        // What the session binding resolved to when this ladder started, for
+        // the countdown switch check below. Compared against a fresh
+        // resolve after each countdown: a change means the user switched
+        // model/provider (or the old one was removed/disabled and the
+        // binding re-resolved) DURING the wait. Snapshotting at the start
+        // matters: `currentProvider` may be a group-fallback member that
+        // already differs from the binding's primary, and that pre-existing
+        // difference is not a user switch - the retry stays on the member
+        // the router chose. Entry id + instance id, not model.id alone:
+        // two instances can serve the same model id.
+        let initialResolved = resolveCurrentEntry()
+        var lastResolvedEntryId = initialResolved?.id
+        var lastResolvedInstanceId = initialResolved?.providerInstanceId
         let retryDelays = delays ?? Self.retryDelays
         for attempt in (afterAbandoned == nil ? 0 : 1)...retryDelays.count {
             if attempt > 0 {
@@ -105,11 +118,23 @@ extension AIChatViewModel {
                 self.autoRetryCountdown = 0
                 chatMessage?.error = nil
 
-                // Re-read current model binding — user may have switched models during countdown
+                // Re-read current model binding — the user may have switched
+                // model OR provider during the countdown. Compare the entry
+                // and the provider instance, not just model.id: switching
+                // from one relay to another serving the same model id must
+                // send the retry to the new provider, and so must deleting
+                // or disabling the old one (resolveCurrentEntry then lands
+                // on a different entry, or on the user's new pick). The
+                // providerProblem check below still refuses a pick whose
+                // instance is itself removed/disabled.
                 if let entry = resolveCurrentEntry() {
-                    let newProvider = await makeAgentProvider(for: entry)
-                    if newProvider.model.id != currentProvider.model.id {
-                        logger.info("🔄 Retry: model changed during countdown \(currentProvider.model.id) → \(newProvider.model.id)")
+                    let switched = entry.id != lastResolvedEntryId
+                        || entry.providerInstanceId != lastResolvedInstanceId
+                    lastResolvedEntryId = entry.id
+                    lastResolvedInstanceId = entry.providerInstanceId
+                    if switched {
+                        let newProvider = await makeAgentProvider(for: entry)
+                        logger.info("🔄 Retry: provider changed during countdown \(currentProvider.model.id) → \(newProvider.model.id) (instance \(entry.providerInstanceId))")
                         currentProvider = newProvider
                         checkedEntryId = entry.id
                     }
@@ -204,9 +229,10 @@ extension AIChatViewModel {
         return !tried.contains(next)
     }
 
-    /// [FIX-261029-08] The countdown before the one same-model retry after a
-    /// 429 (`RateLimitInfo.sameModelRetryDelay`), shown like the auto-retry
-    /// countdown: the error on the row and "Retry in Ns".
+    /// [FIX-261029-08] The countdown before a same-model retry after a 429
+    /// (`RateLimitInfo.retryDelay(attempt:)`; a Retry-After beyond its cap
+    /// never reaches here), shown like the auto-retry countdown: the error
+    /// on the row and "Retry in Ns".
     func waitBeforeRateLimitRetry(seconds: Int, error: LLMError, chatMessage: ChatMessage?,
                                   attempt: Int = 1, maxAttempts: Int = RateLimitInfo.maxRateLimitRetries) async throws {
         try Task.checkCancellation()
@@ -310,7 +336,8 @@ extension AIChatViewModel {
         if let prior = priorError {
             applyMaxTokensDowngrade(
                 error: prior, modelId: model.id,
-                sentMaxTokens: dynamicMaxTokens(provider: initialProvider, model: model, lastContextTokens: lastContextTokens))
+                sentMaxTokens: dynamicMaxTokens(provider: initialProvider, model: model, lastContextTokens: lastContextTokens, entryId: activeEntryId),
+                entryId: activeEntryId)
         }
 
         // [FIX-261029-08] `priorError` is why the caller is asking again. When
@@ -323,14 +350,18 @@ extension AIChatViewModel {
         var carriedCause: Error? = priorError
         if let prior = priorError, let info = prior.rateLimitInfo,
            !hasUntriedFallback(groupId: activeGroupId, entryId: currentEntryId, tried: triedEntries) {
+            // A Retry-After beyond the cap is not waited out and not
+            // retried early: the error surfaces, naming the wait.
+            guard let delay = info.retryDelay(attempt: 1) else { throw prior }
             rateLimitRetryCount = 1
-            try await waitBeforeRateLimitRetry(seconds: info.retryDelay(attempt: 1), error: prior,
+            try await waitBeforeRateLimitRetry(seconds: delay, error: prior,
                                                chatMessage: chatMessage, attempt: 1)
         }
 
         // What the last attempt actually sent, for a max_tokens step-down.
         var lastSentMaxTokens = 0
         var lastSentModelId = model.id
+        var lastSentEntryId = currentEntryId
         do {
             let _aeid = activeEntryId; let _agid = activeGroupId
             let _strategy = _agid.flatMap { ProviderConfigStore.shared.group(for: $0) }?.fallbackStrategy.rawValue ?? "none"
@@ -412,9 +443,10 @@ extension AIChatViewModel {
                 // First attempt: call provider directly (no auto-retry) so we can
                 // distinguish fallbackable errors from network errors.
                 let currentModel = currentEntryId.flatMap { ProviderConfigStore.shared.entry(for: $0)?.model } ?? model
-                let maxTok = dynamicMaxTokens(provider: currentProvider, model: currentModel, lastContextTokens: lastContextTokens)
+                let maxTok = dynamicMaxTokens(provider: currentProvider, model: currentModel, lastContextTokens: lastContextTokens, entryId: currentEntryId)
                 lastSentMaxTokens = maxTok
                 lastSentModelId = currentModel.id
+                lastSentEntryId = currentEntryId
                 var thinkLvl = sessionId.flatMap { ProviderConfigStore.shared.inferenceConfig(for: $0)?.thinkingLevel } ?? .off
                 // [T-fallback-thinking-preclamp] When falling back (e.g. a
                 // Responses-API primary at xhigh → a Chat-API seed model that
@@ -497,7 +529,8 @@ extension AIChatViewModel {
                 // neither, and another member would only be asked the same
                 // over-large number. The 429 budget is not touched.
                 if applyMaxTokensDowngrade(error: error, modelId: lastSentModelId,
-                                           sentMaxTokens: lastSentMaxTokens) != nil {
+                                           sentMaxTokens: lastSentMaxTokens,
+                                           entryId: lastSentEntryId) != nil {
                     continue
                 }
                 // [FIX-261029-04] (OpenMinis#485) Refused for its byte size:
@@ -514,13 +547,17 @@ extension AIChatViewModel {
                 // limited strategy's "fallback" with no group did, re-sending
                 // at once.
                 if let info = error.rateLimitInfo, rateLimitRetryCount < RateLimitInfo.maxRateLimitRetries,
-                   !hasUntriedFallback(groupId: activeGroupId, entryId: currentEntryId, tried: triedEntries) {
+                   !hasUntriedFallback(groupId: activeGroupId, entryId: currentEntryId, tried: triedEntries),
+                   let delay = info.retryDelay(attempt: rateLimitRetryCount + 1) {
                     rateLimitRetryCount += 1
-                    try await waitBeforeRateLimitRetry(seconds: info.retryDelay(attempt: rateLimitRetryCount),
+                    try await waitBeforeRateLimitRetry(seconds: delay,
                                                        error: error, chatMessage: chatMessage,
                                                        attempt: rateLimitRetryCount)
                     continue
                 }
+                // A Retry-After beyond the cap (retryDelay == nil) falls
+                // through: group fallback if a member is left, else the
+                // error surfaces below naming how long to wait.
                 // Provider-level error (rate limit, invalid key, provider rejection):
                 // immediately try next model in group without retry countdown.
                 logger.error("🔀ROUTE entry=\(currentEntryId ?? "nil") fallbackable error: \(error.localizedDescription)")
@@ -680,7 +717,7 @@ extension AIChatViewModel {
                         messages: requestMessages,
                         systemPrompt: currentSystemPrompt,
                         tools: tools,
-                        maxTokens: dynamicMaxTokens(provider: currentProvider, model: retryModel, lastContextTokens: lastContextTokens),
+                        maxTokens: dynamicMaxTokens(provider: currentProvider, model: retryModel, lastContextTokens: lastContextTokens, entryId: currentEntryId),
                         chatMessage: chatMessage,
                         delays: retryDelaysFor(error: error, hasGroup: hasFallbackTarget),
                         entryId: currentEntryId
@@ -713,7 +750,8 @@ extension AIChatViewModel {
                     if let llm = rawRetryError as? LLMError,
                        applyMaxTokensDowngrade(
                            error: llm, modelId: retryModel.id,
-                           sentMaxTokens: dynamicMaxTokens(provider: currentProvider, model: retryModel, lastContextTokens: lastContextTokens)) != nil {
+                           sentMaxTokens: dynamicMaxTokens(provider: currentProvider, model: retryModel, lastContextTokens: lastContextTokens, entryId: currentEntryId),
+                           entryId: currentEntryId) != nil {
                         continue
                     }
                     // [FIX-261029-08] The re-sends may have ended on a 429 (a
@@ -723,14 +761,17 @@ extension AIChatViewModel {
                     let error: Error = (rawRetryError as? LLMError)?.withRateLimitCause(retryCause) ?? rawRetryError
                     if let llm = error as? LLMError, let info = llm.rateLimitInfo,
                        rateLimitRetryCount < RateLimitInfo.maxRateLimitRetries,
-                       !hasUntriedFallback(groupId: activeGroupId, entryId: currentEntryId, tried: triedEntries) {
+                       !hasUntriedFallback(groupId: activeGroupId, entryId: currentEntryId, tried: triedEntries),
+                       let delay = info.retryDelay(attempt: rateLimitRetryCount + 1) {
                         rateLimitRetryCount += 1
                         carriedCause = llm
-                        try await waitBeforeRateLimitRetry(seconds: info.retryDelay(attempt: rateLimitRetryCount),
+                        try await waitBeforeRateLimitRetry(seconds: delay,
                                                            error: llm, chatMessage: chatMessage,
                                                            attempt: rateLimitRetryCount)
                         continue
                     }
+                    // Retry-After beyond the cap: no same-model retry; the
+                    // fallback / throw below surfaces it with the wait named.
                     // Auto-retry exhausted — attempt group fallback
                     logger.error("🔀ROUTE auto-retry exhausted for entry=\(currentEntryId ?? "nil"), attempting group fallback")
                     if let eid = currentEntryId, let entry = ProviderConfigStore.shared.entry(for: eid) {

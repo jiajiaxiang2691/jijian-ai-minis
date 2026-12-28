@@ -1142,7 +1142,7 @@ extension AIChatViewModel {
             // `max_tokens` from it. Taken before the image budget, like every
             // other measurement, so estimate and calibration stay comparable.
             let dispatchInputTokens = recordContextDispatch(history: contextHistory, model: activeModel)
-            logger.info("[CtxMeter] dispatch model=\(activeModel.id) estimate=\(self.lastDispatchEstimate) ratio=\(String(format: "%.3f", self.lastDispatchRatio)) predicted=\(dispatchInputTokens) maxTokens=\(self.dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens))")
+            logger.info("[CtxMeter] dispatch model=\(activeModel.id) estimate=\(self.lastDispatchEstimate) ratio=\(String(format: "%.3f", self.lastDispatchRatio)) predicted=\(dispatchInputTokens) maxTokens=\(self.dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens, entryId: activeEntryId))")
             contextHistory = applyRequestImageBudget(contextHistory)
             // [T-msgidx-oob] Re-resync before subscripting. The loop-top resync
             // (~line 4698) is not sufficient for this site: the in-loop
@@ -1444,7 +1444,7 @@ extension AIChatViewModel {
                             messages: reminderHistory,
                             systemPrompt: userSystemPrompt,
                             tools: tools,
-                            maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
+                            maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens, entryId: activeEntryId),
                             chatMessage: messages[msgIdx],
                             entryId: activeEntryId
                         )
@@ -1604,7 +1604,7 @@ extension AIChatViewModel {
                             messages: applyRequestImageBudget(effectiveAgentHistory()),
                             systemPrompt: userSystemPrompt,
                             tools: tools,
-                            maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
+                            maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens, entryId: activeEntryId),
                             chatMessage: messages[msgIdx],
                             entryId: activeEntryId,
                             // [FIX-261029-08] The broken request went out: wait

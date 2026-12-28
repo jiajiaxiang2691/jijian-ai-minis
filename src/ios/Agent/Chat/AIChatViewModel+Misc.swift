@@ -326,7 +326,25 @@ extension AIChatViewModel {
     /// Returns `min(provider.defaultMaxTokens, contextWindow - inputTokens)`, floored at 1024.
     /// `lastContextTokens` is the API-reported input token count from the last call;
     /// when 0 (first call in a turn), falls back to char-based estimate.
-    func dynamicMaxTokens(provider: any AgentProvider, model: LLMModel, lastContextTokens: Int = 0) -> Int {
+    /// Identity a max_tokens step-down is remembered under: the provider
+    /// INSTANCE and its endpoint, not just the model id. Two relays can
+    /// serve the same model id with different output caps; a step-down one
+    /// of them forced must not shrink requests to the other. The endpoint
+    /// is part of the key so repointing an instance at another relay does
+    /// not inherit the old relay's cap. No entry (a caller that only has a
+    /// provider object) keys under "unknown", which only ever matches
+    /// other entry-less calls for the same model.
+    func maxTokensDowngradeKey(entryId: String?, modelId: String) -> String {
+        guard let entryId, let entry = ProviderConfigStore.shared.entry(for: entryId) else {
+            return "unknown|\(modelId)"
+        }
+        let instance = ProviderConfigStore.shared.instance(for: entry.providerInstanceId)
+        let endpoint = instance?.customBaseURL ?? instance?.providerType.rawValue ?? "unknown"
+        return "\(entry.providerInstanceId)|\(endpoint)|\(modelId)"
+    }
+
+    func dynamicMaxTokens(provider: any AgentProvider, model: LLMModel, lastContextTokens: Int = 0,
+                          entryId: String? = nil) -> Int {
         // Upper bound: prefer the user's configured value on this model.
         //
         // `model.maxOutputTokens` already combines `ModelEntry.baseModel.maxOutputTokens`
@@ -342,9 +360,10 @@ extension AIChatViewModel {
         // Then clamp by the global ceiling (1M) and by any step-down a
         // provider rejection already forced for this model.
         let modelOrProvider = model.maxOutputTokens ?? provider.defaultMaxTokens
-        // A step-down a provider rejection forced for this model caps every
-        // later request too (applyMaxTokensDowngrade), not just the retry.
-        let downgradeCap = maxTokensDowngradeOverrides[model.id] ?? Int.max
+        // A step-down a provider rejection forced for this provider
+        // instance + model caps every later request to it too
+        // (applyMaxTokensDowngrade), not just the retry.
+        let downgradeCap = maxTokensDowngradeOverrides[maxTokensDowngradeKey(entryId: entryId, modelId: model.id)] ?? Int.max
         let upperBound = min(Self.globalMaxTokensCeiling, modelOrProvider, downgradeCap)
 
         let contextWindow = effectiveContextWindow(for: model)
@@ -399,15 +418,17 @@ extension AIChatViewModel {
     /// is stored on the view model, so dynamicMaxTokens applies it to the
     /// retry AND to every later round of this session.
     @discardableResult
-    func applyMaxTokensDowngrade(error: LLMError, modelId: String, sentMaxTokens: Int) -> Int? {
+    func applyMaxTokensDowngrade(error: LLMError, modelId: String, sentMaxTokens: Int,
+                                 entryId: String? = nil) -> Int? {
         guard case .providerError(let message) = error else { return nil }
-        let steps = maxTokensDowngradeSteps[modelId] ?? 0
+        let key = maxTokensDowngradeKey(entryId: entryId, modelId: modelId)
+        let steps = maxTokensDowngradeSteps[key] ?? 0
         guard steps < MaxTokensDowngrade.maxSteps,
               let next = MaxTokensDowngrade.nextTokens(message: message, current: sentMaxTokens)
         else { return nil }
-        maxTokensDowngradeOverrides[modelId] = next
-        maxTokensDowngradeSteps[modelId] = steps + 1
-        logger.warning("📐 max_tokens rejected for \(modelId) at \(sentMaxTokens); stepping down to \(next) (step \(steps + 1)/\(MaxTokensDowngrade.maxSteps)): \(message.prefix(200))")
+        maxTokensDowngradeOverrides[key] = next
+        maxTokensDowngradeSteps[key] = steps + 1
+        logger.warning("📐 max_tokens rejected for \(modelId) (entry \(entryId ?? "unknown")) at \(sentMaxTokens); stepping down to \(next) (step \(steps + 1)/\(MaxTokensDowngrade.maxSteps)): \(message.prefix(200))")
         return next
     }
 }

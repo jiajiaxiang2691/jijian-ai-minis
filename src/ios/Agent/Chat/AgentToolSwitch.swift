@@ -21,10 +21,10 @@ import Foundation
 // appear here — decided in review: they are the model's basic working
 // set, not something to withhold per user.
 //
-// Every switch reads ON (see `isEnabled`): tools are never withheld by a
-// setting. The enum and keys remain so stored values and the Settings rows
-// keep working as records, and so every consumer keeps one read to go
-// through if gating ever returns.
+// The switches are real gates: `isEnabled` reads the stored value, and a
+// switch with no stored value reads its default (ON for all three). Turning
+// one off in Settings removes the tool from the schema, refuses a stale
+// call in the dispatcher, and closes the CLI bridges that check it.
 enum AgentToolSwitch: String, CaseIterable {
     case browser = "agent.tools.browser.enabled"
     case agents = "agent.tools.agents.enabled"
@@ -67,11 +67,10 @@ enum AgentToolSwitch: String, CaseIterable {
     /// prompt builder, the dispatcher and the CLI bridges — so the switch and
     /// its default are the whole story.
     nonisolated var isEnabled: Bool {
-        // Tools are always on: no switch intercepts them. A stored `false`
-        // from an older build is ignored, so browser_use / sub agents /
-        // user_ask are available on every run. The keys and defaults stay
-        // for storage compatibility; the Settings toggles no longer gate.
-        true
+        // The stored value wins; no stored value means the default (ON).
+        // `object(forKey:)` rather than `bool(forKey:)` so "never touched"
+        // is distinguishable from an explicit OFF.
+        (UserDefaults.standard.object(forKey: key) as? Bool) ?? defaultValue
     }
 
     /// The switch governing a tool name; nil = always available.

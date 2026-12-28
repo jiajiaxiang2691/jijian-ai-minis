@@ -422,28 +422,37 @@ final class KeepScreenAwakeController {
 ///   - `childJobsPerParent` (8): sub agents running at once PER PARENT
 ///     conversation (AgentJobRegistry). Each parent has its own 8; parents do
 ///     not compete for them.
+///   - `totalAgentLoops` (24): the global gate over BOTH kinds - top-level
+///     session loops plus sub agent loops (running or admitted-and-starting)
+///     never exceed this in total. Without it the per-parent caps alone
+///     allowed 12 parents x 8 sub agents + the 12 parents = 108 loops at
+///     once, since sub agents take no session slot. A child that would pass
+///     the total queues like one that hits its per-parent cap; a top-level
+///     session that would pass it waits like one that hits the session
+///     slots. Neither can deadlock the other: running children always make
+///     progress and free total capacity, and a parent awaiting a queued
+///     child holds only its session slot, which the total already counts.
 ///   - `queuedDelegationsPerParent` (30): delegations waiting for one of those
 ///     slots, per parent. Past it a delegation is refused, and told it was NOT
 ///     queued.
 ///   - `toolsPerTurn` (20): tool calls one turn runs in parallel.
-///
-/// Worst case these allow: 12 parents x 8 sub agents + the 12 parents = 108 agent
-/// loops at once, with no shell concurrency cap on iOS. Raise any of them with
-/// that in mind.
 enum ConcurrencyLimits {
     static let shippingSessionSlots = 12
     static let shippingChildJobsPerParent = 8
+    static let shippingTotalAgentLoops = 24
     static let shippingQueuedDelegationsPerParent = 30
     static let shippingToolsPerTurn = 20
 
     #if DEBUG
     static var sessionSlots: Int { LoadTestLimits.sessionSlots ?? shippingSessionSlots }
     static var childJobsPerParent: Int { LoadTestLimits.childJobs ?? shippingChildJobsPerParent }
+    static var totalAgentLoops: Int { LoadTestLimits.totalAgentLoops ?? shippingTotalAgentLoops }
     static var queuedDelegationsPerParent: Int { LoadTestLimits.queuedDelegations ?? shippingQueuedDelegationsPerParent }
     static var toolsPerTurn: Int { LoadTestLimits.toolsPerTurn ?? shippingToolsPerTurn }
     #else
     static var sessionSlots: Int { shippingSessionSlots }
     static var childJobsPerParent: Int { shippingChildJobsPerParent }
+    static var totalAgentLoops: Int { shippingTotalAgentLoops }
     static var queuedDelegationsPerParent: Int { shippingQueuedDelegationsPerParent }
     static var toolsPerTurn: Int { shippingToolsPerTurn }
     #endif
@@ -459,6 +468,8 @@ enum LoadTestLimits {
     nonisolated(unsafe) static var sessionSlots: Int?
     /// ConcurrencyLimits.childJobsPerParent (shipping: 8 per parent).
     nonisolated(unsafe) static var childJobs: Int?
+    /// ConcurrencyLimits.totalAgentLoops (shipping: 24 total).
+    nonisolated(unsafe) static var totalAgentLoops: Int?
     /// ConcurrencyLimits.queuedDelegationsPerParent (shipping: 30 per parent).
     nonisolated(unsafe) static var queuedDelegations: Int?
     /// ConcurrencyLimits.toolsPerTurn (shipping: 20).
@@ -479,12 +490,35 @@ struct SessionSlotLease: Equatable {
 
 /// Limits the number of sessions actively running LLM requests.
 /// Excess sessions are suspended in FIFO order and resumed when slots free up.
-/// Sub agent runs are exempt (see `ConcurrencyLimits`).
+/// Sub agent runs take no session slot (see `ConcurrencyLimits`), but they
+/// DO count toward the global `totalAgentLoops` gate, which this manager
+/// enforces for top-level sessions and `AgentJobRegistry` enforces for
+/// child admission.
 @MainActor
 final class SessionConcurrencyManager: ObservableObject {
     static let shared = SessionConcurrencyManager()
 
     var maxConcurrent: Int { ConcurrencyLimits.sessionSlots }
+
+    /// Agent loops in flight right now: top-level sessions holding a slot
+    /// plus sub agents running or admitted-and-starting.
+    var totalAgentLoopsInFlight: Int {
+        runningSessions.count + AgentJobRegistry.shared.childLoopsInFlight
+    }
+
+    /// Whether a new top-level loop may start now: a session slot is free
+    /// AND the global total gate has room.
+    var hasCapacityForNewLoop: Bool {
+        runningSessions.count < maxConcurrent
+            && totalAgentLoopsInFlight < ConcurrencyLimits.totalAgentLoops
+    }
+
+    /// Capacity may have freed outside this manager (a sub agent finished
+    /// or its start reservation was released): wake the head waiter, which
+    /// re-checks capacity before taking a slot.
+    func agentLoopCapacityFreed() {
+        resumeNextWaiter()
+    }
 
     @Published private(set) var runningSessions: Set<String> = []
     @Published private(set) var suspendedSessions: [String] = []
@@ -505,20 +539,38 @@ final class SessionConcurrencyManager: ObservableObject {
         releaseSlot(sessionId: lease.sessionId)
     }
 
-    /// Acquire a processing slot. Returns immediately if under limit, otherwise suspends until a slot opens.
+    /// Acquire a processing slot. Returns immediately if under both limits
+    /// (session slots and the global total gate), otherwise suspends FIFO
+    /// until capacity opens. A woken waiter re-checks: the capacity that
+    /// woke it may have been claimed by a queued sub agent first.
     private func acquireSlot(sessionId: String) async throws {
-        if runningSessions.count < maxConcurrent {
-            runningSessions.insert(sessionId)
-            return
+        // A waiter woken only to find a queued sub agent claimed the total
+        // capacity first keeps its place at the head of the queue.
+        var requeueAtFront = false
+        while !hasCapacityForNewLoop {
+            if !suspendedSessions.contains(sessionId) {
+                suspendedSessions.append(sessionId)
+            }
+            let atFront = requeueAtFront
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if atFront {
+                    waiters.insert((id: sessionId, continuation: continuation), at: 0)
+                } else {
+                    waiters.append((id: sessionId, continuation: continuation))
+                }
+            }
+            requeueAtFront = true
+            do {
+                try Task.checkCancellation()
+            } catch {
+                suspendedSessions.removeAll { $0 == sessionId }
+                // This waiter will not take the capacity it was woken for;
+                // hand the wake-up to the next in line.
+                resumeNextWaiter()
+                throw error
+            }
         }
-
-        // Over limit — suspend and wait
-        suspendedSessions.append(sessionId)
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            waiters.append((id: sessionId, continuation: continuation))
-        }
-        // After resuming, check if the task was cancelled while waiting
-        try Task.checkCancellation()
+        suspendedSessions.removeAll { $0 == sessionId }
         runningSessions.insert(sessionId)
     }
 
@@ -543,9 +595,8 @@ final class SessionConcurrencyManager: ObservableObject {
     }
 
     private func resumeNextWaiter() {
-        guard !waiters.isEmpty else { return }
+        guard !waiters.isEmpty, hasCapacityForNewLoop else { return }
         let next = waiters.removeFirst()
-        suspendedSessions.removeAll { $0 == next.id }
         next.continuation.resume()
     }
 }

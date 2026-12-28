@@ -1485,13 +1485,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// Accumulates reasons for provider fallbacks within a single attempt, consumed by runAgentLoop to insert info blocks.
     var fallbackReasons: [(model: String, instance: String, reason: String)] = []
 
-    /// Per-model max_tokens step-down after a provider rejected the asked
-    /// value as over its limit (MaxTokensDowngrade): the value to cap at,
-    /// and how many step-downs this model has used (at most
-    /// MaxTokensDowngrade.maxSteps). Read by dynamicMaxTokens, so the
+    /// Per-provider-instance max_tokens step-down after a provider rejected
+    /// the asked value as over its limit (MaxTokensDowngrade): the value to
+    /// cap at, and how many step-downs that instance + model has used (at
+    /// most MaxTokensDowngrade.maxSteps). Read by dynamicMaxTokens, so the
     /// lowered value also governs the NEXT agent-loop round instead of
     /// re-asking the rejected number every round. In memory only, keyed by
-    /// model id; the 429 retry budget is separate and untouched.
+    /// `maxTokensDowngradeKey` (provider instance + endpoint + model id, so
+    /// two relays serving one model id do not share a cap); the 429 retry
+    /// budget is separate and untouched.
     var maxTokensDowngradeOverrides: [String: Int] = [:]
     var maxTokensDowngradeSteps: [String: Int] = [:]
 
