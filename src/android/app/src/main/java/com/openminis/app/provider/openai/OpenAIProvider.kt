@@ -232,6 +232,9 @@ class OpenAIProvider private constructor(
     companion object {
         /** [T-android-max-tokens-default] iOS OpenAIAgentProvider.defaultMaxTokens. */
         const val CHAT_COMPLETIONS_DEFAULT_MAX_TOKENS = 128_000
+
+        /** Cap on a provider-returned image download (see downloadImageBytes). */
+        private const val MAX_IMAGE_DOWNLOAD_BYTES = 20L * 1024 * 1024
         const val RESPONSES_DEFAULT_MAX_TOKENS = 128_000
 
         /** [FIX-261128-01] The Responses schema's documented default. */
@@ -604,8 +607,18 @@ class OpenAIProvider private constructor(
 
     private val isOAuth: Boolean get() = oauthTokenProvider != null
 
+    /**
+     * This instance for learned-state keys: the provider-instance id
+     * ProviderFactory tagged us with ([thinkingRuleInstanceId]) plus the
+     * base URL, so two instances on one relay (or one model id on two
+     * relays) never share routing lessons or max_tokens step-downs.
+     */
+    override val routingIdentityKey: String
+        get() = "openai|${thinkingRuleInstanceId.orEmpty()}|$basePath"
+
     /** [FIX-261114-46] Key of what this endpoint said about this model's API. */
-    private val endpointMemoryKey: String get() = EndpointRouting.Memory.key(basePath, model.id)
+    private val endpointMemoryKey: String
+        get() = EndpointRouting.Memory.key(basePath, model.id, thinkingRuleInstanceId)
 
     /**
      * Who may learn a route from a refusal: Copilot ([endpointByModel]) and
@@ -630,16 +643,18 @@ class OpenAIProvider private constructor(
         )
 
     /**
-     * Responses API at [basePath]: what the endpoint itself taught us about
-     * this model wins over the per-instance switch (a relay that refused
-     * `/responses` as Chat-Completions-only must not be retried there just
-     * because the switch is on, and a Responses-only relay must be reached
-     * even when the user filled it in as a plain OpenAI instance), then the
-     * switch, then the model's own route.
+     * Responses API at [basePath]. The user's manual switch wins: with
+     * [responsesOptIn] on (the per-instance toggle, or the dedicated
+     * Responses provider type) a learned "Chat-Completions-only" lesson
+     * never overrides it — the user who flipped the switch after a refusal
+     * means it. With the switch off, what the endpoint taught us decides
+     * (a Responses-only relay filled in as a plain OpenAI instance is still
+     * reached), then the model's own route.
      */
     private val useResponsesAPI: Boolean
-        get() = (if (canLearnEndpoint) EndpointRouting.Memory.get(endpointMemoryKey) else null)
-            ?: (responsesOptIn || routesToResponsesByModel)
+        get() = responsesOptIn ||
+            ((if (canLearnEndpoint) EndpointRouting.Memory.get(endpointMemoryKey) else null)
+                ?: routesToResponsesByModel)
 
     private val forceChatCompletions: Boolean get() = chatCompletionsOnly && !routesToResponsesByModel
 
@@ -1305,8 +1320,8 @@ class OpenAIProvider private constructor(
         val item = try {
             JSONObject(text).optJSONArray("data")?.optJSONObject(0)
         } catch (e: Exception) {
-            throw LLMError.ProviderError("Unreadable image reply: ${text.take(200)}")
-        } ?: throw LLMError.ProviderError("No image data in Codex response: ${text.take(200)}")
+            throw LLMError.ProviderError("Unreadable image reply (bodyLen=${text.length})")
+        } ?: throw LLMError.ProviderError("No image data in Codex response (bodyLen=${text.length})")
         item.optString("b64_json").takeIf { it.isNotEmpty() }?.let { b64 ->
             return try {
                 Base64.decode(b64, Base64.DEFAULT)
@@ -1315,11 +1330,8 @@ class OpenAIProvider private constructor(
             }
         }
         val url = item.optString("url").takeIf { it.isNotEmpty() }
-            ?: throw LLMError.ProviderError("No image data in Codex response: ${text.take(200)}")
-        return client.newCall(Request.Builder().url(url).build()).execute().use { r ->
-            if (!r.isSuccessful) throw mapHttpError(r.code, r.body?.string().orEmpty())
-            r.body?.bytes() ?: ByteArray(0)
-        }
+            ?: throw LLMError.ProviderError("No image data in Codex response (bodyLen=${text.length})")
+        return downloadImageBytes(url)
     }
 
     /**
@@ -1508,7 +1520,7 @@ class OpenAIProvider private constructor(
                 } ?: false)
             com.openminis.app.logging.AppLogger.info(
                 "OpenAIProvider",
-                "[T321] → REQ url=${request.url} model=${model.id} stream=${body.optBoolean("stream", false)} " +
+                "[T321] → REQ url=${redactedUrlForLog(request.url.toString())} model=${model.id} stream=${body.optBoolean("stream", false)} " +
                     "headerKeys=${request.headers.names()} authPresent=$authPresent " +
                     "messages=$msgsLen tools=$toolsLen temp=$temp maxTokens=$maxTok hasSystem=$hasSystem " +
                     "useResponsesAPI=${!chatCompletions} bodyLen=${bodyStr.length}"
@@ -1623,11 +1635,12 @@ class OpenAIProvider private constructor(
         }
         if (!response.isSuccessful) {
             val errorBody = response.body?.string() ?: ""
-            // T321: full error body — debug-only, but kept unconditional here
-            // since non-2xx is rare and the body is critical for diagnosis.
+            // Status and length only: an error body can echo request
+            // content and credentials, and the mapped error below already
+            // carries the provider's message to the UI.
             com.openminis.app.logging.AppLogger.error(
                 "OpenAIProvider",
-                "[T321] ← HTTP ${response.code} error body: $errorBody"
+                "[T321] ← HTTP ${response.code} error bodyLen=${errorBody.length}"
             )
             response.close()
             // T302: skip the LLMRequestLog write entirely on release builds —
@@ -1872,7 +1885,7 @@ class OpenAIProvider private constructor(
                 val event = try { JSONObject(payload) } catch (e: Exception) {
                     com.openminis.app.logging.AppLogger.warning(
                         "OpenAIProvider",
-                        "[T321] SSE JSON parse failed: ${e.message} payload=${payload.take(300)}"
+                        "[T321] SSE JSON parse failed: ${e.message} payloadLen=${payload.length}"
                     )
                     continue
                 }
@@ -1891,7 +1904,7 @@ class OpenAIProvider private constructor(
                 // it is real per-token overhead on the hot streaming path and
                 // does not belong in a shipped build.
                 if (com.openminis.app.BuildConfig.DEBUG) {
-                    android.util.Log.d("ToolChain[Provider]", "RAW SSE: $payload")
+                    android.util.Log.d("ToolChain[Provider]", "RAW SSE payloadLen=${payload.length}")
                 }
                 sseEventCount++
 
@@ -2018,9 +2031,9 @@ class OpenAIProvider private constructor(
                                 val itemId = item.optString("id", "")
                                 val acc = responsesToolCalls.remove(itemId) ?: continue
                                 val argsStr = item.optString("arguments", acc.args.toString())
-                                val args = try { JSONObject(argsStr) } catch (_: Exception) { JSONObject() }
+                                val args = parseToolArgsOrThrow(argsStr, acc.name)
                                 val combined = combineResponsesAPIIds(acc.callId, itemId)
-                                android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete (Responses) id=$combined name=${acc.name} args=${args.toString().take(300)}")
+                                android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete (Responses) id=$combined name=${acc.name} argsLen=${args.toString().length}")
                                 send(LLMStreamChunk.ToolCallComplete(combined, acc.name, args))
                             }
                         }
@@ -2039,9 +2052,19 @@ class OpenAIProvider private constructor(
                                 ?: "response.failed with no error detail"
                             com.openminis.app.logging.AppLogger.error(
                                 "OpenAIProvider",
-                                "Responses API response.failed — code=$code message=$message"
+                                "Responses API response.failed — code=$code messageLen=${message.length}"
                             )
-                            if (code == "server_error" || code == "rate_limit_exceeded") {
+                            if (code == "rate_limit_exceeded") {
+                                // A 429 in stream clothing: it must take
+                                // the rate-limit path (waited backoff,
+                                // shared turn budget, group fallback), not
+                                // the generic transient ladder that would
+                                // re-send within seconds.
+                                throw LLMError.RateLimited(
+                                    detail = com.openminis.app.data.model.RateLimitText.summarize(message),
+                                )
+                            }
+                            if (code == "server_error") {
                                 // Transient family: retry on the same model
                                 // rather than falling back through the group.
                                 throw LLMError.TransientError("[$code] $message")
@@ -2379,30 +2402,51 @@ class OpenAIProvider private constructor(
                 if (fin.visible.isNotEmpty()) send(LLMStreamChunk.Text(fin.visible))
             }
 
-            // Emit ToolCallComplete for all accumulated tool calls
+            // Emit ToolCallComplete for accumulated tool calls — only when
+            // the stream actually finished. A stream that ends without a
+            // finish_reason, or with arguments that do not parse, was cut
+            // mid-call: dispatching it (the old behaviour, with fabricated
+            // empty arguments on a parse failure) executes a tool the model
+            // never finished writing. Throwing a transient error instead
+            // puts the round on the same-model retry ladder; nothing has
+            // been dispatched yet, so the retry cannot duplicate execution.
             for ((_, acc) in toolCallAccumulators) {
-                if (acc.id.isNotEmpty() && acc.name.isNotEmpty()) {
-                    val args = try { JSONObject(acc.args.toString()) } catch (_: Exception) { JSONObject() }
-                    android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete id=${acc.id} name=${acc.name} args=${args.toString().take(300)}")
-                    send(LLMStreamChunk.ToolCallComplete(acc.id, acc.name, args))
-                }
-            }
-            // Drain Responses-API tool accumulators that didn't get an output_item.done
-            // before the stream closed. Without this, mid-tool-call truncation (server
-            // closes connection while function_call_arguments is still streaming) leaves
-            // ChatViewModel.toolCalls empty: the agent loop sees no tool calls, exits,
-            // and the UI hangs with the tool thumbnail spinning while the stop button
-            // disappears (T247 root cause; same path hit by T237 DeepSeek truncation).
-            for ((itemId, acc) in responsesToolCalls) {
-                if (acc.callId.isNotEmpty() && acc.name.isNotEmpty()) {
-                    val args = try { JSONObject(acc.args.toString()) } catch (_: Exception) { JSONObject() }
-                    val combined = combineResponsesAPIIds(acc.callId, itemId)
-                    com.openminis.app.logging.AppLogger.warning(
-                        "OpenAIProvider",
-                        "Stream ended mid-tool-call id=$combined name=${acc.name} argsLen=${acc.args.length} — flushing as ToolCallComplete (T248)",
+                if (acc.id.isEmpty() || acc.name.isEmpty()) continue
+                if (!sawFinishReason || com.openminis.app.provider.StopReasons.isMaxTokens(finishReason)) {
+                    throw LLMError.TransientError(
+                        "stream ended mid-tool-call (${acc.name}) " +
+                            "(finish_reason=${finishReason ?: "missing"}) — " +
+                            "not executing the truncated call",
                     )
-                    send(LLMStreamChunk.ToolCallComplete(combined, acc.name, args))
                 }
+                if (com.openminis.app.provider.StopReasons.isRefusal(finishReason)) continue
+                val args = parseToolArgsOrThrow(acc.args.toString(), acc.name)
+                android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete id=${acc.id} name=${acc.name} argsLen=${args.toString().length}")
+                send(LLMStreamChunk.ToolCallComplete(acc.id, acc.name, args))
+            }
+            // Responses-API accumulators that never got output_item.done.
+            // When the response itself completed and the streamed arguments
+            // parse, the call is whole and only the done frame was lost.
+            // Otherwise the stream was cut mid-call: same rule as above —
+            // never flush a truncated call as complete.
+            for ((itemId, acc) in responsesToolCalls) {
+                if (acc.callId.isEmpty() || acc.name.isEmpty()) continue
+                if (!sawFinishReason || com.openminis.app.provider.StopReasons.isMaxTokens(finishReason)) {
+                    throw LLMError.TransientError(
+                        "stream ended mid-tool-call (${acc.name}) " +
+                            "(finish_reason=${finishReason ?: "missing"}) — " +
+                            "not executing the truncated call",
+                    )
+                }
+                if (com.openminis.app.provider.StopReasons.isRefusal(finishReason)) continue
+                val args = parseToolArgsOrThrow(acc.args.toString(), acc.name)
+                val combined = combineResponsesAPIIds(acc.callId, itemId)
+                com.openminis.app.logging.AppLogger.warning(
+                    "OpenAIProvider",
+                    "Stream ended without output_item.done id=$combined name=${acc.name} " +
+                        "argsLen=${acc.args.length} — arguments parse and response completed, completing the call",
+                )
+                send(LLMStreamChunk.ToolCallComplete(combined, acc.name, args))
             }
             responsesToolCalls.clear()
 
@@ -2588,7 +2632,7 @@ class OpenAIProvider private constructor(
 
         com.openminis.app.logging.AppLogger.info(
             "OpenAIProvider",
-            "[ModelUseRoute] route=raw-passthrough method=$verb url=$url " +
+            "[ModelUseRoute] route=raw-passthrough method=$verb url=${redactedUrlForLog(url)} " +
                 "bodyKeys=[${bodyObject?.keys()?.asSequence()?.sorted()?.joinToString(",") ?: ""}] " +
                 "headerOverrides=[${headers.keys.sorted().joinToString(",")}]",
         )
@@ -2688,7 +2732,7 @@ class OpenAIProvider private constructor(
 
             com.openminis.app.logging.AppLogger.info(
                 "OpenAIProvider",
-                "[ModelUseRoute] → images/generations url=$url model=${model.id} n=$n " +
+                "[ModelUseRoute] → images/generations url=${redactedUrlForLog(url)} model=${model.id} n=$n " +
                     "size=$size quality=$quality respFormat=${if (triedWithoutFormat) "<none>" else "b64_json"}",
             )
 
@@ -2712,7 +2756,7 @@ class OpenAIProvider private constructor(
             if (statusCode !in 200..299) {
                 com.openminis.app.logging.AppLogger.warning(
                     "OpenAIProvider",
-                    "[ModelUseRoute] images/generations HTTP $statusCode body=${responseBody.take(300)}",
+                    "[ModelUseRoute] images/generations HTTP $statusCode bodyLen=${responseBody.length}",
                 )
                 throw mapHttpError(statusCode, responseBody)
             }
@@ -2812,7 +2856,7 @@ class OpenAIProvider private constructor(
 
             com.openminis.app.logging.AppLogger.info(
                 "OpenAIProvider",
-                "[ModelUseRoute] → images/edits url=$url model=${model.id} n=$n " +
+                "[ModelUseRoute] → images/edits url=${redactedUrlForLog(url)} model=${model.id} n=$n " +
                     "size=$size quality=$quality images=${images.size} " +
                     "respFormat=${if (triedWithoutFormat) "<none>" else "b64_json"}",
             )
@@ -2836,7 +2880,7 @@ class OpenAIProvider private constructor(
             if (statusCode !in 200..299) {
                 com.openminis.app.logging.AppLogger.warning(
                     "OpenAIProvider",
-                    "[ModelUseRoute] images/edits HTTP $statusCode body=${responseBody.take(300)}",
+                    "[ModelUseRoute] images/edits HTTP $statusCode bodyLen=${responseBody.length}",
                 )
                 throw mapHttpError(statusCode, responseBody)
             }
@@ -2894,19 +2938,15 @@ class OpenAIProvider private constructor(
                 val urlStr = item.safeOptString("url", "")
                 if (urlStr.isNotEmpty()) {
                     try {
-                        val dlReq = Request.Builder().url(urlStr).get().build()
-                        val dlResp = client.newCall(dlReq).execute()
-                        val dlBytes = dlResp.body?.bytes()
-                        val ctMime = dlResp.header("Content-Type")
-                        dlResp.close()
-                        if (dlBytes != null && dlBytes.isNotEmpty()) {
-                            val mime = hintMime ?: ctMime ?: detectImageMime(dlBytes)
+                        val dlBytes = downloadImageBytes(urlStr)
+                        if (dlBytes.isNotEmpty()) {
+                            val mime = hintMime ?: detectImageMime(dlBytes)
                             attachments.add(LLMMediaAttachment(LLMMediaAttachment.MediaType.IMAGE, mime, dlBytes))
                         }
                     } catch (e: Exception) {
                         com.openminis.app.logging.AppLogger.warning(
                             "OpenAIProvider",
-                            "[ModelUseRoute] failed to download image from $urlStr: ${e.message}",
+                            "[ModelUseRoute] failed to download image from ${redactedUrlForLog(urlStr)}: ${e.message}",
                         )
                     }
                 }
@@ -4811,6 +4851,102 @@ class OpenAIProvider private constructor(
             }
         }
 
+    /**
+     * Tool-call arguments as JSON. Blank means a no-argument call (some
+     * providers omit the field entirely). Non-blank text that does not
+     * parse is a truncated/corrupt call: throw a transient error so the
+     * round retries, instead of dispatching the tool with fabricated
+     * empty arguments.
+     */
+    private fun parseToolArgsOrThrow(argsStr: String, toolName: String): JSONObject {
+        if (argsStr.isBlank()) return JSONObject()
+        return try {
+            JSONObject(argsStr)
+        } catch (_: Exception) {
+            throw LLMError.TransientError(
+                "tool call ($toolName) arrived with truncated/invalid JSON arguments " +
+                    "(argsLen=${argsStr.length}) — not executing it",
+            )
+        }
+    }
+
+    /**
+     * A URL safe to write to the log: scheme/host/port/path only. Query
+     * strings and fragments carry signed-URL tokens and api-version keys
+     * and never belong in a log line.
+     */
+    private fun redactedUrlForLog(url: String): String {
+        val parsed = url.toHttpUrlOrNull()
+            ?: return url.substringBefore('?').substringBefore('#')
+        return parsed.newBuilder().query(null).fragment(null).build().toString()
+    }
+
+    /**
+     * Download a provider-returned image URL with the checks a server-
+     * supplied URL needs: http(s) only, the host must not resolve to a
+     * loopback/private/link-local address (SSRF into the LAN), redirects
+     * are followed manually so every hop is re-validated, the status must
+     * be 2xx, and the body is capped at [MAX_IMAGE_DOWNLOAD_BYTES] while
+     * streaming — never buffered unbounded.
+     */
+    private fun downloadImageBytes(url: String): ByteArray {
+        var current = url
+        repeat(4) {
+            val parsed = current.toHttpUrlOrNull()
+                ?: throw LLMError.ProviderError("Image URL is not a valid http(s) URL")
+            val addresses = try {
+                InetAddress.getAllByName(parsed.host)
+            } catch (e: Exception) {
+                throw LLMError.ProviderError("Image host does not resolve: ${parsed.host}")
+            }
+            if (addresses.isEmpty() || addresses.any { addr ->
+                    addr.isLoopbackAddress || addr.isSiteLocalAddress ||
+                        addr.isLinkLocalAddress || addr.isMulticastAddress ||
+                        addr.isAnyLocalAddress
+                }
+            ) {
+                throw LLMError.ProviderError(
+                    "Refusing to download an image from a private/loopback address (${parsed.host})",
+                )
+            }
+            val noRedirect = client.newBuilder().followRedirects(false).build()
+            noRedirect.newCall(Request.Builder().url(parsed).get().build()).execute().use { resp ->
+                if (resp.code in 300..399) {
+                    val location = resp.header("Location")
+                        ?: throw LLMError.ProviderError("Image download redirect without a Location (HTTP ${resp.code})")
+                    current = parsed.resolve(location)?.toString()
+                        ?: throw LLMError.ProviderError("Image download redirect is not a valid URL")
+                    return@repeat
+                }
+                if (!resp.isSuccessful) {
+                    throw LLMError.ProviderError("Image download failed (HTTP ${resp.code})")
+                }
+                val body = resp.body ?: throw LLMError.ProviderError("Image download returned no body")
+                if (body.contentLength() > MAX_IMAGE_DOWNLOAD_BYTES) {
+                    throw LLMError.ProviderError(
+                        "Image is too large (${body.contentLength()} bytes, limit $MAX_IMAGE_DOWNLOAD_BYTES)",
+                    )
+                }
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                body.byteStream().use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (out.size() + read > MAX_IMAGE_DOWNLOAD_BYTES) {
+                            throw LLMError.ProviderError(
+                                "Image is too large (over $MAX_IMAGE_DOWNLOAD_BYTES bytes)",
+                            )
+                        }
+                        out.write(buffer, 0, read)
+                    }
+                }
+                return out.toByteArray()
+            }
+        }
+        throw LLMError.ProviderError("Image download redirected too many times")
+    }
+
     private fun mapHttpError(statusCode: Int, body: String, retryAfter: String? = null): LLMError {
         if (statusCode == 401 || statusCode == 403) return LLMError.InvalidApiKey()
         if (statusCode == 429) return LLMError.RateLimited.fromResponse(retryAfter, body)
@@ -4821,7 +4957,7 @@ class OpenAIProvider private constructor(
             val errorMessage = error?.safeOptString("message", "") ?: body
             "[$statusCode] $errorMessage"
         } catch (_: Exception) {
-            "HTTP $statusCode: ${body.take(500)}"
+            "HTTP $statusCode: ${com.openminis.app.data.model.RateLimitText.redact(body.take(500))}"
         }
 
         val transientCodes = setOf(500, 502, 503, 504, 529)

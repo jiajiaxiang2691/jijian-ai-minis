@@ -126,7 +126,15 @@ internal object EndpointRouting {
     object Memory {
         private val learned = ConcurrentHashMap<String, Boolean>()
 
-        fun key(basePath: String, modelId: String): String = "${basePath.trimEnd('/')}|$modelId"
+        /**
+         * Per provider instance AND endpoint AND model: two instances on
+         * the same base URL (different accounts/keys) do not share a
+         * lesson, and neither do two relays serving the same model id.
+         * [instanceId] is null only for providers built outside
+         * ProviderFactory (tests, one-off calls).
+         */
+        fun key(basePath: String, modelId: String, instanceId: String? = null): String =
+            "${instanceId.orEmpty()}|${basePath.trimEnd('/')}|$modelId"
 
         fun get(key: String): Boolean? = learned[key]
 
