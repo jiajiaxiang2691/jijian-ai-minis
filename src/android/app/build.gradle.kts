@@ -49,8 +49,8 @@ android {
         applicationId = "com.openminis.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 49
-        versionName = "1.16-beta.11"
+        versionCode = 50
+        versionName = "1.16.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -126,6 +126,19 @@ android {
     val minisKeystorePath = System.getenv("MINIS_KEYSTORE_PATH").orEmpty()
     val minisKeystorePassword = System.getenv("MINIS_KEYSTORE_PASSWORD").orEmpty()
     val minisSigning = minisKeystorePath.isNotEmpty() && minisKeystorePassword.isNotEmpty()
+    if (!minisSigning) {
+        // Explicit, not silent: without MINIS_KEYSTORE_PATH /
+        // MINIS_KEYSTORE_PASSWORD, release/perf fall back to the DEBUG
+        // signing config. That is deliberate for CI (build-android.yml
+        // provides no signing variables and ships a directly-installable
+        // debug-signed APK), so this warns instead of failing the build —
+        // but a release artifact must never be mistaken for one signed
+        // with the maintainer keystore.
+        logger.warn(
+            "WARNING: MINIS_KEYSTORE_PATH/MINIS_KEYSTORE_PASSWORD not set — " +
+                "release/perf will be signed with the DEBUG key, not the maintainer keystore."
+        )
+    }
     signingConfigs {
         if (minisSigning) {
             create("minis") {
