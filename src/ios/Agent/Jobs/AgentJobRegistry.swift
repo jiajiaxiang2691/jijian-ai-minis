@@ -408,6 +408,12 @@ final class AgentJobRegistry: ObservableObject {
     /// already holds one, so routing helpers through the same pool could leave
     /// every parent waiting behind its own children. (Before this change the
     /// comment here said the same, but the child's `send()` took a slot anyway.)
+    ///
+    /// They DO count toward the global `ConcurrencyLimits.totalAgentLoops`
+    /// gate (top-level loops + child loops), enforced in `freeChildSlots`
+    /// below: per-parent caps alone allowed 12 parents x 8 children + 12
+    /// parents = 108 loops at once. A child past the total queues exactly
+    /// like one past its per-parent cap.
     static var maxChildJobsPerParent: Int { ConcurrencyLimits.childJobsPerParent }
 
     /// [T-sub-agents-queue] Delegations that arrived while all slots were busy.
@@ -615,6 +621,10 @@ final class AgentJobRegistry: ObservableObject {
         jobs[jobId]?.task?.cancel()
         jobs[jobId] = nil
         JobInsuranceNotification.cancel(jobId: jobId)
+        // Removing a running child frees per-parent and global capacity
+        // without going through finish(); let waiters use it.
+        drainQueuedDelegations()
+        SessionConcurrencyManager.shared.agentLoopCapacityFreed()
         jobsDidChange()
     }
 
@@ -715,10 +725,18 @@ final class AgentJobRegistry: ObservableObject {
         + AIChatViewModel.helperWrapUpGraceSeconds * TimeInterval(SubAgentBudgetClock.maxExtensions + 1) + 300
 
     // BEGIN PerParentAdmission
-    /// Child jobs running across every parent - diagnostics only; admission
-    /// is per parent.
+    /// Child jobs running across every parent. Admission is per parent AND
+    /// under the global total gate; this is the child half of that total.
     var runningChildJobCount: Int {
         jobs.values.filter { $0.target.isChildOfCurrent && $0.state == .running }.count
+    }
+
+    /// Child loops in flight for the global total gate: running jobs plus
+    /// admitted starts that have not reached `.running` yet (reservations).
+    /// A job in the brief overlap (running, reservation not yet released)
+    /// counts twice, which only ever under-admits.
+    var childLoopsInFlight: Int {
+        runningChildJobCount + childStartReservations.count
     }
 
     /// [T-limits-per-parent] Child jobs running for one parent.
@@ -743,17 +761,27 @@ final class AgentJobRegistry: ObservableObject {
     }
 
     /// Release a reservation; a freed reservation may let a queued delegation
-    /// start, so the queue is drained after it.
+    /// start, so the queue is drained after it. It also frees global total
+    /// capacity, which may let a waiting top-level session start.
     func releaseChildStart(key: String) {
         guard childStartReservations.removeValue(forKey: key) != nil else { return }
         drainQueuedDelegations()
+        SessionConcurrencyManager.shared.agentLoopCapacityFreed()
     }
 
     /// Free child slots of `parent`, not counting the reservation `key` holds
     /// (the caller's own, when it is the start that reservation was made for).
+    /// The smaller of the parent's own allowance and what the global total
+    /// gate (`ConcurrencyLimits.totalAgentLoops` across top-level + child
+    /// loops) still has room for.
     func freeChildSlots(parent parentSessionId: String, excludingReservation key: String? = nil) -> Int {
         let reserved = childStartReservations.filter { $0.value == parentSessionId && $0.key != key }.count
-        return Self.maxChildJobsPerParent - runningChildJobCount(parent: parentSessionId) - reserved
+        let perParent = Self.maxChildJobsPerParent - runningChildJobCount(parent: parentSessionId) - reserved
+        let ownReservation = key.flatMap { childStartReservations[$0] } != nil ? 1 : 0
+        let totalInFlight = SessionConcurrencyManager.shared.runningSessions.count
+            + childLoopsInFlight - ownReservation
+        let global = ConcurrencyLimits.totalAgentLoops - totalInFlight
+        return min(perParent, global)
     }
 
     func canStartChildJob(parent parentSessionId: String, excludingReservation key: String? = nil) -> Bool {
@@ -847,6 +875,9 @@ final class AgentJobRegistry: ObservableObject {
                                         userInfo: ["state": final.rawValue, "dependentJobIds": dependents])
         // [T-sub-agents-queue] A slot just freed — start whatever was waiting.
         drainQueuedDelegations()
+        // The finish also freed global total capacity; a top-level session
+        // waiting on that gate (not on a session slot) can start now.
+        SessionConcurrencyManager.shared.agentLoopCapacityFreed()
         // Terminal jobs stay listable until the parent is gone; a loop job
         // with fires left is re-armed by its producer, not here.
         jobsDidChange()

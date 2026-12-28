@@ -505,14 +505,14 @@ extension AIChatViewModel {
                 .init(parentSessionId: parentSid, args: args, toolUseId: toolUseId))
             guard queued else {
                 return reject("helper_limit",
-                              "This conversation already has \(AgentJobRegistry.maxChildJobsPerParent) sub agents running and \(AgentJobRegistry.maxQueuedDelegationsPerParent) more queued. Wait for some to finish, then delegate this task again — it was NOT queued.")
+                              "Sub agent slots are full (\(AgentJobRegistry.maxChildJobsPerParent) per conversation, \(ConcurrencyLimits.totalAgentLoops) agent loops in total) and this conversation already has \(AgentJobRegistry.maxQueuedDelegationsPerParent) delegations queued. Wait for some to finish, then delegate this task again — it was NOT queued.")
             }
             let json = Self.jsonString([
                 "ok": true, "status": "queued",
                 "queued_behind": registry.runningChildJobCount(parent: parentSid) + registry.queuedCount(parent: parentSid) - 1,
                 "detail": overTurnAllowance
                     ? "More than \(Self.helperMaxPerAssistantTurn) delegations in one turn. This task is QUEUED and will start automatically as slots free; its result arrives as a new message like any other. Do not re-delegate it."
-                    : "All \(AgentJobRegistry.maxChildJobsPerParent) sub agent slots of this conversation are busy. This task is QUEUED and will start automatically when one frees; its result arrives as a new message like any other. Do not re-delegate it.",
+                    : "Sub agent slots are busy (\(AgentJobRegistry.maxChildJobsPerParent) per conversation, \(ConcurrencyLimits.totalAgentLoops) agent loops in total). This task is QUEUED and will start automatically when one frees; its result arrives as a new message like any other. Do not re-delegate it.",
             ])
             writeParentBlock(msgIdx: msgIdx, blockIdx: blockIdx, content: json)
             logger.info("[subagent_task] QUEUED tool=\(toolUseId.prefix(12)) behind \(registry.runningChildJobCount(parent: parentSid)) running in \(parentSid.prefix(8))")
@@ -2263,7 +2263,7 @@ extension AIChatViewModel {
             // A full queue refuses, and says so - reporting "queued" here left a
             // resume that would never start.
             guard registry.enqueueDelegation(.init(parentSessionId: parentSid, args: args, toolUseId: toolUseId)) else {
-                return "this conversation already has \(AgentJobRegistry.maxChildJobsPerParent) sub agents running and \(AgentJobRegistry.maxQueuedDelegationsPerParent) queued; it was NOT queued - resume it again once some finish"
+                return "sub agent slots are full (\(AgentJobRegistry.maxChildJobsPerParent) per conversation, \(ConcurrencyLimits.totalAgentLoops) agent loops in total) and this conversation already has \(AgentJobRegistry.maxQueuedDelegationsPerParent) queued; it was NOT queued - resume it again once some finish"
             }
             // [FEAT-261102-03] A run going on leaves its block alone: what it
             // holds is the result the parent has, and read again at the start.
@@ -2271,7 +2271,7 @@ extension AIChatViewModel {
                 writeParentBlock(toolUseId: toolUseId,
                                  content: Self.jsonString([
                                     "ok": true, "status": "queued",
-                                    "detail": "All \(AgentJobRegistry.maxChildJobsPerParent) sub agent slots of this conversation are busy; this resume is queued and starts when one frees.",
+                                    "detail": "Sub agent slots are busy (\(AgentJobRegistry.maxChildJobsPerParent) per conversation, \(ConcurrencyLimits.totalAgentLoops) agent loops in total); this resume is queued and starts when one frees.",
                                  ]),
                                  status: .running)
             }

@@ -276,7 +276,7 @@ enum ScheduledJobRunner {
         var waited = false
         while !registry.canStartChildJob(parent: parent) {
             if !waited {
-                logger.info("[Sched] FIRE \(job.logLabel) deferred — parent \(parent.prefix(8)) has \(AgentJobRegistry.maxChildJobsPerParent) sub agents running")
+                logger.info("[Sched] FIRE \(job.logLabel) deferred — no sub agent slot for parent \(parent.prefix(8)) (per-parent \(AgentJobRegistry.maxChildJobsPerParent), total \(ConcurrencyLimits.totalAgentLoops) loops)")
                 waited = true
             }
             do { try await Task.sleep(nanoseconds: childSlotPollSeconds * 1_000_000_000) } catch { return false }
