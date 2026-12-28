@@ -186,10 +186,22 @@ object AgentJobRegistry {
      * ([com.openminis.app.service.SessionConcurrencyManager.MAX_CONCURRENT]):
      * a child's loop skips acquireSlot (`helperConfig != null`). A parent
      * awaiting its helper holds its own slot, so routing helpers through the
-     * same pool would deadlock every parent behind its own children (§4.4).
-     * Worst case is therefore 12 parents × 8 children + 12 = 108 loops.
+     * same 12-slot pool would deadlock every parent behind its own children
+     * (§4.4). Instead a wider global gate caps ALL agent loops together —
+     * top-level sessions plus every active child, nested ones included — at
+     * [MAX_TOTAL_AGENT_LOOPS]. Past it, delegations queue (never dropped)
+     * and drain as loops finish. 24 leaves room for 12 parents each awaiting
+     * a child that can still run, so the gate cannot deadlock a fan-out.
      */
     const val MAX_CONCURRENT_CHILD_JOBS_PER_PARENT = 8
+
+    /** Global ceiling on agent loops running at once, children included. */
+    const val MAX_TOTAL_AGENT_LOOPS = 24
+
+    /** Agent loops running now: top-level sessions + active child jobs. */
+    val totalAgentLoopCount: Int
+        get() = com.openminis.app.service.SessionConcurrencyManager.runningSessions.value.size +
+            totalRunningChildJobCount
 
     /**
      * [T-loadtest-limits] The per-parent cap admission uses:
@@ -304,9 +316,14 @@ object AgentJobRegistry {
         _jobs.value.values.filter { it.isActive }.mapNotNull { it.target.parentSessionIdOrNull }
             .groupingBy { it }.eachCount()
 
-    /** [T-new-limits] Whether [parentSessionId] may start one more child job now. */
+    /**
+     * [T-new-limits] Whether [parentSessionId] may start one more child job
+     * now: its own per-parent cap AND the global [MAX_TOTAL_AGENT_LOOPS]
+     * gate both have room. Callers queue when this is false.
+     */
     fun canStartChildJob(parentSessionId: String): Boolean =
-        runningChildJobCount(parentSessionId) < maxConcurrentChildJobsPerParent
+        runningChildJobCount(parentSessionId) < maxConcurrentChildJobsPerParent &&
+            totalAgentLoopCount < MAX_TOTAL_AGENT_LOOPS
 
     /**
      * [T-new-limits] Wait until [parentSessionId] has a free child slot, at most
@@ -317,7 +334,12 @@ object AgentJobRegistry {
     suspend fun awaitChildSlot(parentSessionId: String, timeoutMs: Long): Boolean {
         if (canStartChildJob(parentSessionId)) return true
         return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-            jobs.first { canStartChildJob(parentSessionId) }
+            // The global gate can also free up when a top-level session
+            // ends, which emits nothing on [jobs] — watch both.
+            combine(
+                jobs,
+                com.openminis.app.service.SessionConcurrencyManager.runningSessions,
+            ) { _, _ -> Unit }.first { canStartChildJob(parentSessionId) }
             true
         } ?: false
     }
@@ -409,6 +431,19 @@ object AgentJobRegistry {
      * already released.
      */
     private val queuedStarters = java.util.concurrent.ConcurrentHashMap<String, (QueuedDelegation) -> Boolean>()
+
+    init {
+        // A top-level session ending frees room under the global gate
+        // without any child job finishing, so nothing else would drain the
+        // queue. drainIfStalled is a no-op unless a queued delegation can
+        // actually start now.
+        // Main: registry mutation (and the starters it calls) is main-thread.
+        registryScope.launch(Dispatchers.Main) {
+            com.openminis.app.service.SessionConcurrencyManager.runningSessions.collect {
+                drainIfStalled()
+            }
+        }
+    }
 
     fun registerQueuedStarter(parentSessionId: String, starter: (QueuedDelegation) -> Boolean) {
         if (parentSessionId.isEmpty()) return
