@@ -12,7 +12,9 @@ import android.content.Context
  *
  * The read lives HERE, rather than only in the UI: the tool schema builder,
  * the loop's dispatcher and the CLI offload bridges all call [isToolEnabled].
- * It always answers true — tools are never withheld by a setting.
+ * The stored value is honoured: no record means [defaultValue] (on for
+ * every switch today), and a switch the user turned off in Settings really
+ * removes the tool.
  */
 enum class AgentToolSwitch(val key: String, val defaultValue: Boolean) {
     /** browser_use — mature, on by default. */
@@ -29,12 +31,7 @@ enum class AgentToolSwitch(val key: String, val defaultValue: Boolean) {
     ;
 
     fun isEnabled(context: Context): Boolean =
-        // Tools are always on: no switch intercepts them. A stored `false`
-        // from an older build is ignored, so browser_use / sub agents /
-        // user_ask are available on every run. The keys and defaults stay
-        // for storage compatibility; the Settings toggles no longer gate.
-        // Mirrors iOS AgentToolSwitch.isEnabled.
-        true
+        prefs(context).getBoolean(key, defaultValue)
 
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(key, enabled).apply()
