@@ -25,13 +25,7 @@ what converge on the product.**
 
 Official website: **[openminis.app](https://openminis.app)**
 
-<a href="https://apps.apple.com/app/id6759188481">
-  <img alt="Download on the App Store" height="48" src="assets/badge-appstore.svg" />
-</a>
-&nbsp;
-<a href="https://github.com/OpenMinis/OpenMinis/releases">
-  <img alt="Get the APK on GitHub" height="48" src="assets/badge-android.svg" />
-</a>
+> 魔改版安装包见本仓库 Releases（未签名，需自签）。
 
 ![Minis on iOS — deep research, chat, agent runtime, integrations, iCloud sync and granular permissions](assets/screenshots.png)
 
@@ -117,7 +111,7 @@ and new features land first.
 
 **→ [Join the TestFlight beta](https://testflight.apple.com/join/3BdkA5c3)**
 
-On Android, the [releases page](https://github.com/OpenMinis/OpenMinis/releases)
+On Android, the [releases page](https://github.com/jiajiaxiang2691/jijian-ai-minis/releases)
 always carries the latest APK.
 
 ---
