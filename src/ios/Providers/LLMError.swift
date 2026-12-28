@@ -155,9 +155,12 @@ enum LLMError: LocalizedError {
 /// its own "fallback" 1.6 s later, got 429 again, and the run ended with
 /// "Rate limited - please try again later" - the timeout that started it
 /// was gone from the message). So:
-///   - the wait comes from the server's Retry-After when it sends one;
-///   - without a model group the same model is tried once more after that
-///     wait (`sameModelRetryDelay`); with a group the next member takes over
+///   - the wait comes from the server's Retry-After when it sends one,
+///     honoured up to `maxRetryAfterWait`; a longer Retry-After is not
+///     waited out and not retried early either - the error surfaces (or a
+///     group falls back) and the message says how long to wait;
+///   - without a model group the same model is retried after that wait
+///     (`retryDelay(attempt:)`); with a group the next member takes over
 ///     at once, as before;
 ///   - the message keeps the cause and a short, redacted summary of the body.
 struct RateLimitInfo: Sendable, Equatable {
@@ -171,18 +174,12 @@ struct RateLimitInfo: Sendable, Equatable {
     /// Coding Plan key on the pay-as-you-go endpoint). Shown after the status.
     var hint: String? = nil
 
-    /// The longest Retry-After the same model is retried after.
-    static let maxSameModelWait = 30
-    /// The wait when the server sends no Retry-After.
-    static let defaultSameModelWait = 5
-
-    /// Seconds to wait before the one retry on the same model, or nil when
-    /// the server asked for longer than `maxSameModelWait`: a retry before
-    /// the server's own time would only be refused again.
-    var sameModelRetryDelay: Int? {
-        guard let ra = retryAfterSeconds else { return Self.defaultSameModelWait }
-        return ra <= Self.maxSameModelWait ? max(1, ra) : nil
-    }
+    /// The longest server Retry-After that is waited out before retrying
+    /// the same model. Beyond this the wait is the user's to make, not the
+    /// run's: retrying earlier would only be refused again, and holding a
+    /// run (and its background budget) for minutes on a quota window helps
+    /// nobody. The error message names the wait instead.
+    static let maxRetryAfterWait = 120
 
     /// [T-429-backoff] Same-model retries after a 429 before giving up.
     /// Relay endpoints cap pending requests per key, and the agent loop
@@ -192,17 +189,32 @@ struct RateLimitInfo: Sendable, Equatable {
     static let rateLimitBackoff = [5, 10, 20, 40, 60]
 
     /// Wait before same-model retry `attempt` (1-based) after this 429:
-    /// the server's Retry-After when it sends one (capped at 60 s),
-    /// otherwise the exponential ladder above.
-    func retryDelay(attempt: Int) -> Int {
-        if let ra = retryAfterSeconds { return min(60, max(1, ra)) }
+    /// the server's Retry-After when it sends one, honoured exactly up to
+    /// `maxRetryAfterWait`; otherwise the exponential ladder above.
+    /// Nil when the server asked for longer than `maxRetryAfterWait`:
+    /// do not retry this model now - surface the error (its message says
+    /// how long to wait) or fall back to another group member.
+    func retryDelay(attempt: Int) -> Int? {
+        if let ra = retryAfterSeconds {
+            return ra > Self.maxRetryAfterWait ? nil : max(1, ra)
+        }
         let idx = min(max(attempt, 1), Self.rateLimitBackoff.count) - 1
         return Self.rateLimitBackoff[idx]
     }
 
+    /// A Retry-After too long to wait out, in words ("about 45 min").
+    static func waitDescription(seconds: Int) -> String {
+        if seconds < 3600 { return "about \((seconds + 59) / 60) min" }
+        return "about \((seconds + 3599) / 3600) h"
+    }
+
     var message: String {
         var status = "HTTP 429"
-        if let ra = retryAfterSeconds { status += ", retry after \(ra) s" }
+        if let ra = retryAfterSeconds {
+            status += ra > Self.maxRetryAfterWait
+                ? ", retry after \(Self.waitDescription(seconds: ra)) — too long to wait automatically, so this was not retried; try again after that"
+                : ", retry after \(ra) s"
+        }
         if let detail { status += ": \(detail)" }
         if let cause {
             // A cause that ends a sentence would read "answering.; the retry".
@@ -237,20 +249,35 @@ struct RateLimitInfo: Sendable, Equatable {
         return AppLocalized("This may be a GLM Coding Plan key, which works only on the Coding Plan endpoint: edit the provider's base URL to …/api/coding/paas/v4, or add it again from the Zhipu template with the Coding Plan option.", comment: "Zhipu 429 code 1113 hint")
     }
 
+    /// Ceiling for a parsed Retry-After (7 days). A server can send any
+    /// digits it likes ("1e30" included); the value only ever feeds a
+    /// comparison against `maxRetryAfterWait` and the message, so clamping
+    /// loses nothing and keeps the Double -> Int conversion trap-free.
+    static let maxParsedRetryAfterSeconds = 7 * 24 * 3600
+
+    /// Seconds from a Double, clamped to `0...maxParsedRetryAfterSeconds`.
+    /// `Int(_:)` traps on overflow, so the clamp happens in Double first.
+    static func clampedRetryAfterSeconds(_ value: Double) -> Int {
+        guard value.isFinite else { return maxParsedRetryAfterSeconds }
+        if value <= 0 { return 0 }
+        return Int(min(value.rounded(.up), Double(maxParsedRetryAfterSeconds)))
+    }
+
     /// Retry-After as seconds from `now`: "120", or an HTTP date
     /// ("Wed, 21 Oct 2026 07:28:00 GMT"). nil when absent or unreadable;
-    /// a date in the past is 0.
+    /// a date in the past is 0; anything huge clamps to
+    /// `maxParsedRetryAfterSeconds`.
     static func parseRetryAfter(_ value: String?, now: Date = Date()) -> Int? {
         guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        if let secs = Int(raw) { return max(0, secs) }
-        if let secs = Double(raw), secs.isFinite { return max(0, Int(secs.rounded(.up))) }
+        if let secs = Int(raw) { return min(max(0, secs), maxParsedRetryAfterSeconds) }
+        if let secs = Double(raw), !secs.isNaN { return clampedRetryAfterSeconds(secs) }
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.timeZone = TimeZone(identifier: "GMT")
         for pattern in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"] {
             fmt.dateFormat = pattern
             if let date = fmt.date(from: raw) {
-                return max(0, Int(date.timeIntervalSince(now).rounded(.up)))
+                return clampedRetryAfterSeconds(date.timeIntervalSince(now))
             }
         }
         return nil
