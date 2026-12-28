@@ -1,5 +1,6 @@
 package com.openminis.app.service
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,8 +15,19 @@ import kotlin.coroutines.resume
  * Excess sessions are suspended in a FIFO queue until a slot frees up.
  *
  * Sub agent (helper) child sessions never take a slot here: their loop skips
- * acquireSlot (`helperConfig != null`), and they are capped separately, per
- * parent, by [com.openminis.app.agent.jobs.AgentJobRegistry.MAX_CONCURRENT_CHILD_JOBS_PER_PARENT].
+ * acquireSlot (`helperConfig != null`). They are capped per parent by
+ * [com.openminis.app.agent.jobs.AgentJobRegistry.MAX_CONCURRENT_CHILD_JOBS_PER_PARENT]
+ * and globally, together with the sessions counted here, by
+ * [com.openminis.app.agent.jobs.AgentJobRegistry.MAX_TOTAL_AGENT_LOOPS].
+ *
+ * Reference counting: two turns of the SAME sessionId share one slot. Each
+ * acquire bumps the count and each release drops it; the slot (and the
+ * running-set entry) is only given up when the count reaches zero, so the
+ * first turn to finish cannot free a slot the second turn still holds.
+ * A waiter cancelled while queued removes only itself — never a same-session
+ * sibling waiter, and never a running entry it did not take. A waiter that
+ * was admitted and then cancelled before it could run hands its reference
+ * back, so admission racing cancellation cannot leak a slot.
  */
 object SessionConcurrencyManager {
     /** [T-new-limits] Agent loop sessions running at once, global (12). */
@@ -40,14 +52,7 @@ object SessionConcurrencyManager {
     fun debugSetMaxConcurrent(n: Int?): Int {
         if (!com.openminis.app.BuildConfig.DEV_TOOLS) return maxConcurrent
         maxConcurrent = (n ?: MAX_CONCURRENT).coerceIn(1, 32)
-        while (true) {
-            val next = synchronized(this) {
-                if (_runningSessions.value.size < maxConcurrent) waitQueue.pollFirst() else null
-            } ?: break
-            _suspendedSessions.value = _suspendedSessions.value - next.sessionId
-            _runningSessions.value = _runningSessions.value + next.sessionId
-            next.continuation.resume(Unit)
-        }
+        admitWaiters()
         println("[T-loadtest-limits] maxConcurrent=$maxConcurrent")
         return maxConcurrent
     }
@@ -61,21 +66,65 @@ object SessionConcurrencyManager {
     private val _suspendedSessions = MutableStateFlow<List<String>>(emptyList())
     val suspendedSessions: StateFlow<List<String>> = _suspendedSessions.asStateFlow()
 
-    private data class Waiter(val sessionId: String, val continuation: Continuation<Unit>)
+    /** References held per running sessionId; guarded by `synchronized(this)`. */
+    private val refCounts = HashMap<String, Int>()
+
+    private class Waiter(val sessionId: String, val continuation: Continuation<Unit>) {
+        /** True once a reference has been taken for this waiter. */
+        var admitted: Boolean = false
+    }
+
     private val waitQueue = LinkedList<Waiter>()
 
-    suspend fun acquireSlot(sessionId: String) {
-        // [T-new-limits] Check-and-take under the lock: two turns starting at
-        // once both saw "a slot is free" and both took it, one over the cap.
-        val fast = synchronized(this) {
-            if (_runningSessions.value.size < maxConcurrent) {
-                _runningSessions.value = _runningSessions.value + sessionId
-                true
-            } else false
+    /** Publish the running set from [refCounts]. Caller holds the lock. */
+    private fun publishRunningLocked() {
+        _runningSessions.value = refCounts.keys.toSet()
+    }
+
+    /** Take one reference for [sessionId] if admission allows. Caller holds the lock. */
+    private fun tryAdmitLocked(sessionId: String): Boolean {
+        val held = refCounts[sessionId] ?: 0
+        if (held == 0 && refCounts.size >= maxConcurrent) return false
+        refCounts[sessionId] = held + 1
+        publishRunningLocked()
+        return true
+    }
+
+    /**
+     * Drop one reference for [sessionId]; true when the slot was actually
+     * freed (count reached zero). Caller holds the lock.
+     */
+    private fun dropRefLocked(sessionId: String): Boolean {
+        val held = refCounts[sessionId] ?: return false
+        if (held <= 1) {
+            refCounts.remove(sessionId)
+            publishRunningLocked()
+            return true
         }
+        refCounts[sessionId] = held - 1
+        return false
+    }
+
+    /** Admit queued waiters while slots are free (FIFO, one reference each). */
+    private fun admitWaiters() {
+        while (true) {
+            val next = synchronized(this) {
+                val head = waitQueue.peekFirst() ?: return
+                if (!tryAdmitLocked(head.sessionId)) return
+                waitQueue.pollFirst()
+                head.admitted = true
+                _suspendedSessions.value = _suspendedSessions.value - head.sessionId
+                head
+            }
+            next.continuation.resume(Unit)
+        }
+    }
+
+    suspend fun acquireSlot(sessionId: String) {
+        // Check-and-take under the lock: two turns starting at once both saw
+        // "a slot is free" and both took it, one over the cap.
+        val fast = synchronized(this) { tryAdmitLocked(sessionId) }
         if (fast) {
-            // [T-STALL-DIAG] Fast path taken — record who now holds slots so a
-            // later leak can be traced back to the turn that opened it.
             println(
                 "[T-STALL-DIAG] slot ACQUIRED-fast sid=$sessionId " +
                     "running=${_runningSessions.value.size}/$maxConcurrent " +
@@ -84,18 +133,6 @@ object SessionConcurrencyManager {
             return
         }
 
-        // [T-STALL-DIAG] SLOW PATH — every slot is taken, so this turn is about
-        // to suspend with NO timeout. This is the prime suspect for the reported
-        // "new session sits on thinking… forever, nothing in the UI, stop button
-        // still armed": if a streamJob is killed before its `finally`
-        // (process death, cancellation gap), its id is never removed from
-        // _runningSessions, and after MAX_CONCURRENT such leaks EVERY new turn
-        // blocks here silently and indefinitely.
-        //
-        // Log WHO holds the slots at the moment we start waiting, then emit a
-        // heartbeat while still blocked, so the log distinguishes:
-        //   - "waiting, holders are real live sessions"  → legitimate queueing
-        //   - "waiting, holders are stale/unknown ids"   → leaked slots (bug)
         val holdersAtWait = _runningSessions.value.toList()
         val waitStartMs = android.os.SystemClock.elapsedRealtime()
         println(
@@ -118,38 +155,41 @@ object SessionConcurrencyManager {
             }
         }
 
-        // Queue and suspend
-        // [T-new-limits] Under the lock like every other write to it: two turns
-        // starting to wait at once each read the old list and one overwrote
-        // the other, so isSuspended() missed a session that was waiting.
+        var waiter: Waiter? = null
         synchronized(this) { _suspendedSessions.value = _suspendedSessions.value + sessionId }
         try {
             suspendCancellableCoroutine { cont ->
-                // [T-new-limits] Re-check under the lock that guards the queue:
-                // a release landing between the fast-path check and this point
-                // found no waiter to wake, and the turn then waited with a free
+                val w = Waiter(sessionId, cont)
+                waiter = w
+                // Re-check under the lock that guards the queue: a release
+                // landing between the fast-path check and this point found
+                // no waiter to wake, and the turn then waited with a free
                 // slot until some later release.
                 val admitted = synchronized(this@SessionConcurrencyManager) {
-                    if (_runningSessions.value.size < maxConcurrent) {
-                        _runningSessions.value = _runningSessions.value + sessionId
+                    if (tryAdmitLocked(sessionId)) {
+                        w.admitted = true
                         _suspendedSessions.value = _suspendedSessions.value - sessionId
                         true
                     } else {
-                        waitQueue.add(Waiter(sessionId, cont))
+                        waitQueue.add(w)
                         false
                     }
                 }
-                if (admitted) {
-                    cont.resume(Unit)
-                    return@suspendCancellableCoroutine
-                }
-                cont.invokeOnCancellation {
-                    synchronized(this@SessionConcurrencyManager) {
-                        waitQueue.removeAll { it.sessionId == sessionId }
-                        _suspendedSessions.value = _suspendedSessions.value - sessionId
-                    }
-                }
+                if (admitted) cont.resume(Unit)
             }
+        } catch (e: CancellationException) {
+            // Cancelled while queued, or admitted but cancelled before this
+            // coroutine ran again. Either way this acquire will never pair
+            // with a releaseSlot from the caller, so clean up here: remove
+            // only THIS waiter from the queue, and hand back the reference
+            // if admission had already taken one.
+            val freed = synchronized(this) {
+                waiter?.let { waitQueue.remove(it) }
+                _suspendedSessions.value = _suspendedSessions.value - sessionId
+                if (waiter?.admitted == true) dropRefLocked(sessionId) else false
+            }
+            if (freed) admitWaiters()
+            throw e
         } finally {
             watchdog.cancel()
             println(
@@ -169,28 +209,17 @@ object SessionConcurrencyManager {
             "holders=${_runningSessions.value.joinToString(",")} " +
             "suspended=${_suspendedSessions.value.joinToString(",")}"
 
-    @Synchronized
     fun releaseSlot(sessionId: String) {
-        val had = sessionId in _runningSessions.value
-        _runningSessions.value = _runningSessions.value - sessionId
+        val freed = synchronized(this) { dropRefLocked(sessionId) }
         println(
-            "[T-STALL-DIAG] slot RELEASED sid=$sessionId wasHeld=$had " +
+            "[T-STALL-DIAG] slot RELEASED sid=$sessionId freed=$freed " +
                 "running=${_runningSessions.value.size}/$maxConcurrent " +
                 "holders=${_runningSessions.value.joinToString(",")}",
         )
-
-        // Resume the next waiter only when a slot is actually free.
-        // [T-new-limits] A release that held nothing — a turn cancelled while
-        // it was still WAITING runs its `finally` release too — used to wake a
-        // waiter anyway, admitting one turn more than the cap (7 of 6).
-        val next = synchronized(this) {
-            if (_runningSessions.value.size < maxConcurrent) waitQueue.pollFirst() else null
-        }
-        if (next != null) {
-            _suspendedSessions.value = _suspendedSessions.value - next.sessionId
-            _runningSessions.value = _runningSessions.value + next.sessionId
-            next.continuation.resume(Unit)
-        }
+        // Only a release that actually freed the slot (last reference) may
+        // admit a waiter; a same-session sibling still holding its
+        // reference keeps the slot.
+        if (freed) admitWaiters()
     }
 
     fun isSuspended(sessionId: String): Boolean = sessionId in _suspendedSessions.value
