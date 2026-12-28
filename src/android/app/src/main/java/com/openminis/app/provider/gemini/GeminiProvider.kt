@@ -40,6 +40,8 @@ class GeminiProvider(
 ) : LLMProvider, com.openminis.app.network.NetworkTagged {
     override val name = "Google"
 
+    override val routingIdentityKey: String get() = "google|$basePath"
+
     private val baseClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.MINUTES)
