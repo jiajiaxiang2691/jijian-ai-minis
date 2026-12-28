@@ -1,6 +1,7 @@
 #!/usr/bin/env swift
-// [T-limits-per-parent] Concurrency caps: 6 session slots, 3 sub agents PER
-// PARENT (outside the session slots), 10 queued delegations per parent, and a
+// [T-limits-per-parent] Concurrency caps: 12 session slots, 8 sub agents PER
+// PARENT (outside the session slots), a global gate of 24 agent loops in
+// total (top-level + sub agents), 30 queued delegations per parent, and a
 // view model cache that cannot thrash against them.
 //
 //   [1] The shipping code, compiled (Mac Catalyst, so UIKit links) and driven:
@@ -108,6 +109,12 @@ actor ChatStore {
     static let shared = ChatStore()
     func sessionExists(id: String) -> Bool { true }
 }
+/// Stub of the background dispatch gate: foreground, everything allowed.
+@MainActor final class BackgroundDispatchGate {
+    static let shared = BackgroundDispatchGate()
+    enum Kind { case tool, shell, browser, subAgent }
+    func allowsDispatch(kind: Kind, sessionId: String?) -> Bool { true }
+}
 """#
 
 let registryHarness = """
@@ -149,38 +156,38 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     let m = SessionConcurrencyManager.shared
     out("s.max", m.maxConcurrent)
     var leases: [SessionSlotLease] = []
-    for i in 0..<6 { leases.append(try! await m.acquire(sessionId: "S\(i)", exempt: false)) }
-    out("s.sixRunning", m.runningSessions.count)
+    for i in 0..<12 { leases.append(try! await m.acquire(sessionId: "S\(i)", exempt: false)) }
+    out("s.twelveRunning", m.runningSessions.count)
     // A sub agent run with every slot taken: no wait, no slot.
     let helper = try! await m.acquire(sessionId: "CHILD", exempt: true)
     out("s.helperHolds", helper.holdsSlot)
-    out("s.helperNotCounted", m.runningSessions.count == 6 && !m.runningSessions.contains("CHILD"))
-    // A 7th conversation waits.
-    var seventh: SessionSlotLease?
-    let waiter = Task { @MainActor in seventh = try? await m.acquire(sessionId: "S6", exempt: false) }
+    out("s.helperNotCounted", m.runningSessions.count == 12 && !m.runningSessions.contains("CHILD"))
+    // A 13th conversation waits.
+    var thirteenth: SessionSlotLease?
+    let waiter = Task { @MainActor in thirteenth = try? await m.acquire(sessionId: "S12", exempt: false) }
     for _ in 0..<20 { await Task.yield() }
-    out("s.seventhSuspended", m.isSuspended("S6") && seventh == nil)
+    out("s.thirteenthSuspended", m.isSuspended("S12") && thirteenth == nil)
     // Releasing the helper's lease must NOT free a slot or wake the waiter.
     m.release(helper)
     for _ in 0..<20 { await Task.yield() }
-    out("s.helperReleaseNoop", m.isSuspended("S6") && m.runningSessions.count == 6)
+    out("s.helperReleaseNoop", m.isSuspended("S12") && m.runningSessions.count == 12)
     // A real release wakes it.
     m.release(leases.removeFirst())
     _ = await waiter.value
-    out("s.seventhRuns", seventh?.holdsSlot == true && m.runningSessions.contains("S6") && m.runningSessions.count == 6)
+    out("s.thirteenthRuns", thirteenth?.holdsSlot == true && m.runningSessions.contains("S12") && m.runningSessions.count == 12)
     // Cancelled while queued: no lease, nothing to release, count intact.
-    let cancelled = Task { @MainActor () -> SessionSlotLease? in try? await m.acquire(sessionId: "S7", exempt: false) }
+    let cancelled = Task { @MainActor () -> SessionSlotLease? in try? await m.acquire(sessionId: "S13", exempt: false) }
     for _ in 0..<20 { await Task.yield() }
-    let wasSuspended = m.isSuspended("S7")
+    let wasSuspended = m.isSuspended("S13")
     cancelled.cancel()
-    m.cancelWait(sessionId: "S7")
+    m.cancelWait(sessionId: "S13")
     let got = await cancelled.value
-    out("s.cancelledWhileQueued", wasSuspended && got == nil && !m.runningSessions.contains("S7") && m.runningSessions.count == 6)
+    out("s.cancelledWhileQueued", wasSuspended && got == nil && !m.runningSessions.contains("S13") && m.runningSessions.count == 12)
     for l in leases { m.release(l) }
-    if let s = seventh { m.release(s) }
+    if let s = thirteenth { m.release(s) }
     out("s.allReleased", m.runningSessions.isEmpty)
     #if DEBUG
-    LoadTestLimits.sessionSlots = 9
+    LoadTestLimits.sessionSlots = 15
     out("s.override", m.maxConcurrent)
     LoadTestLimits.sessionSlots = nil
     #endif
@@ -195,20 +202,52 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     }
 }
 
+@MainActor func runTotalGate() async {
+    // Clean registry + clean session manager; shrink the total gate to 3
+    // so the arithmetic is visible. Reservations count as child loops.
+    let r = AgentJobRegistry.shared
+    let m = SessionConcurrencyManager.shared
+    #if DEBUG
+    LoadTestLimits.totalAgentLoops = 3
+    #endif
+    out("t.cap", ConcurrencyLimits.totalAgentLoops)
+    r.reserveChildStart(key: "t1", parent: "T")
+    r.reserveChildStart(key: "t2", parent: "T")
+    out("t.childAdmitUnderTotal", r.canStartChildJob(parent: "T") && r.freeChildSlots(parent: "T") == 1)
+    r.reserveChildStart(key: "t3", parent: "T")
+    out("t.childBlockedAtTotal", !r.canStartChildJob(parent: "U") && r.freeChildSlots(parent: "U") == 0)
+    // A top-level session waits on the total gate even with session slots free.
+    var lease: SessionSlotLease?
+    let waiter = Task { @MainActor in lease = try? await m.acquire(sessionId: "TOP", exempt: false) }
+    for _ in 0..<20 { await Task.yield() }
+    out("t.topWaitsAtTotal", m.isSuspended("TOP") && lease == nil && m.runningSessions.isEmpty)
+    // A child reservation freeing wakes it.
+    r.releaseChildStart(key: "t3")
+    _ = await waiter.value
+    out("t.topRunsAfterChildFrees", lease?.holdsSlot == true && m.runningSessions.contains("TOP"))
+    if let lease { m.release(lease) }
+    r.releaseChildStart(key: "t1")
+    r.releaseChildStart(key: "t2")
+    #if DEBUG
+    LoadTestLimits.totalAgentLoops = nil
+    #endif
+    out("t.shippingCap", ConcurrencyLimits.totalAgentLoops)
+}
+
 @MainActor func runRegistry() async {
     let r = AgentJobRegistry.shared
     out("r.cap", AgentJobRegistry.maxChildJobsPerParent)
     out("r.queueCap", AgentJobRegistry.maxQueuedDelegationsPerParent)
-    job("A", 3)
+    job("A", 8)
     out("r.aFull", !r.canStartChildJob(parent: "A"))
-    out("r.bFree", r.canStartChildJob(parent: "B") && r.freeChildSlots(parent: "B") == 3)
+    out("r.bFree", r.canStartChildJob(parent: "B") && r.freeChildSlots(parent: "B") == 8)
     out("r.countA", r.runningChildJobCount(parent: "A"))
-    // Per-parent queue cap: A fills 10, the 11th is refused; B unaffected.
+    // Per-parent queue cap: A fills 30, the 31st is refused; B unaffected.
     var accepted = 0
-    for i in 0..<11 where r.enqueueDelegation(.init(parentSessionId: "A", args: [:], toolUseId: "qa\(i)")) { accepted += 1 }
+    for i in 0..<31 where r.enqueueDelegation(.init(parentSessionId: "A", args: [:], toolUseId: "qa\(i)")) { accepted += 1 }
     out("r.aQueued", accepted)
     out("r.bStillQueues", r.enqueueDelegation(.init(parentSessionId: "B", args: [:], toolUseId: "qb0")))
-    // Head-of-line: A's ten come first and A is full; B's one must still start.
+    // Head-of-line: A's thirty come first and A is full; B's one must still start.
     let vmc = ViewModelCache.shared
     for p in ["A", "B", "C"] { _ = vmc.getOrCreate(for: p) }
     AIChatViewModel.started = []
@@ -220,22 +259,22 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     r.drainQueuedDelegations()
     for _ in 0..<50 { await Task.yield() }
     out("r.hol.bStarted", AIChatViewModel.started.map(\.toolUseId) == ["qb0"])
-    out("r.hol.aKeptInOrder", r.queuedDelegations.map(\.toolUseId) == (0..<10).map { "qa\($0)" })
+    out("r.hol.aKeptInOrder", r.queuedDelegations.map(\.toolUseId) == (0..<30).map { "qa\($0)" })
     // A frees ONE slot: exactly one of A's starts, the oldest.
     if let done = r.jobs.values.first(where: { $0.target.parentSessionId == "A" && $0.state == .running }) { done.state = .done }
     AIChatViewModel.started = []
     r.drainQueuedDelegations()
     for _ in 0..<50 { await Task.yield() }
     out("r.oneFreeOneStart", AIChatViewModel.started.map(\.toolUseId) == ["qa0"])
-    out("r.aFullAgain", !r.canStartChildJob(parent: "A") && r.queuedCount(parent: "A") == 9)
-    // Reservations: C has 3 free; queue 5 with a start that does NOT register
-    // (still between admission and markRunning) - only 3 may start.
+    out("r.aFullAgain", !r.canStartChildJob(parent: "A") && r.queuedCount(parent: "A") == 29)
+    // Reservations: C has 8 free; queue 11 with a start that does NOT register
+    // (still between admission and markRunning) - only 8 may start.
     AIChatViewModel.startHook = nil
     AIChatViewModel.started = []
-    for i in 0..<5 { _ = r.enqueueDelegation(.init(parentSessionId: "C", args: [:], toolUseId: "qc\(i)")) }
+    for i in 0..<11 { _ = r.enqueueDelegation(.init(parentSessionId: "C", args: [:], toolUseId: "qc\(i)")) }
     r.drainQueuedDelegations()
     r.drainQueuedDelegations()   // a second pass in the same gap must not over-admit
-    out("r.reservedNoOverAdmit", 5 - r.queuedCount(parent: "C"))
+    out("r.reservedNoOverAdmit", 11 - r.queuedCount(parent: "C"))
     for _ in 0..<50 { await Task.yield() }
     // ...but the drain Task releases each reservation when its start returns, so
     // with nothing registered as running C is free again and the rest start.
@@ -244,14 +283,14 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     out("r.reservationsReleased", r.childStartReservations.isEmpty || r.childStartReservations.values.allSatisfy { $0 != "C" } || r.queuedCount(parent: "C") == 0)
     // Own reservation is not counted against itself.
     r.reserveChildStart(key: "self", parent: "D")
-    r.reserveChildStart(key: "d2", parent: "D")
-    r.reserveChildStart(key: "d3", parent: "D")
+    for i in 2...8 { r.reserveChildStart(key: "d\(i)", parent: "D") }
     out("r.selfExcluded", !r.canStartChildJob(parent: "D") && r.canStartChildJob(parent: "D", excludingReservation: "self"))
-    r.releaseChildStart(key: "self"); r.releaseChildStart(key: "d2"); r.releaseChildStart(key: "d3")
-    out("r.releaseIdempotent", { r.releaseChildStart(key: "self"); return r.freeChildSlots(parent: "D") == 3 }())
+    r.releaseChildStart(key: "self")
+    for i in 2...8 { r.releaseChildStart(key: "d\(i)") }
+    out("r.releaseIdempotent", { r.releaseChildStart(key: "self"); return r.freeChildSlots(parent: "D") == 8 }())
     #if DEBUG
-    LoadTestLimits.childJobs = 5
-    out("r.override", AgentJobRegistry.maxChildJobsPerParent == 5 && r.canStartChildJob(parent: "A"))
+    LoadTestLimits.childJobs = 9
+    out("r.override", AgentJobRegistry.maxChildJobsPerParent == 9 && r.canStartChildJob(parent: "A"))
     LoadTestLimits.childJobs = nil
     LoadTestLimits.queuedDelegations = 12
     out("r.queueOverride", AgentJobRegistry.maxQueuedDelegationsPerParent)
@@ -263,19 +302,19 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     let c = ViewModelCache()
     out("v.softCap", ViewModelCache.softCap)
     out("v.childCap", ViewModelCache.childSoftCap)
-    // Six running conversations, then the user browses four others.
-    for i in 0..<6 { let (vm, _) = c.getOrCreate(for: "run\(i)"); vm.isProcessing = true }
+    // Twelve running conversations, then the user browses four others.
+    for i in 0..<12 { let (vm, _) = c.getOrCreate(for: "run\(i)"); vm.isProcessing = true }
     for i in 0..<4 {
         AIChatViewModel.activeSessionId = "view\(i)"
         _ = c.getOrCreate(for: "view\(i)")
     }
     // poolCounts does not touch the LRU order; `get` would.
-    out("v.browseNoEvict", c.poolCounts.normal == 10)
-    out("v.runningKept", (0..<6).allSatisfy { c.get(for: "run\($0)") != nil })
-    // An 11th: the least recently used IDLE one goes, never a running one.
+    out("v.browseNoEvict", c.poolCounts.normal == 16)
+    out("v.runningKept", (0..<12).allSatisfy { c.get(for: "run\($0)") != nil })
+    // A 17th: the least recently used IDLE one goes, never a running one.
     AIChatViewModel.activeSessionId = "view4"
     _ = c.getOrCreate(for: "view4")
-    out("v.11thEvictsIdleLRU", c.get(for: "view0") == nil && (0..<6).allSatisfy { c.get(for: "run\($0)") != nil }
+    out("v.17thEvictsIdleLRU", c.get(for: "view0") == nil && (0..<12).allSatisfy { c.get(for: "run\($0)") != nil }
         && c.get(for: "view4") != nil)
     // Eighteen running children do not touch the normal pool.
     let before = c.poolCounts.normal
@@ -303,7 +342,7 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     c.setOnScreen("kid3", false)
     out("v.claimReleased", !c.isOnScreen("kid3"))
     #if DEBUG
-    LoadTestLimits.sessionSlots = 12
+    LoadTestLimits.sessionSlots = 20
     out("v.capFollowsSlots", ViewModelCache.softCap)
     LoadTestLimits.sessionSlots = nil
     #endif
@@ -312,9 +351,10 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
 @main struct Main {
     static func main() async {
         await runSessionSlots()
+        await runTotalGate()
         await runRegistry()
         await MainActor.run { runVMCache() }
-        out("ship", "\(ConcurrencyLimits.shippingSessionSlots)/\(ConcurrencyLimits.shippingChildJobsPerParent)/\(ConcurrencyLimits.shippingQueuedDelegationsPerParent)/\(ConcurrencyLimits.shippingToolsPerTurn)")
+        out("ship", "\(ConcurrencyLimits.shippingSessionSlots)/\(ConcurrencyLimits.shippingChildJobsPerParent)/\(ConcurrencyLimits.shippingTotalAgentLoops)/\(ConcurrencyLimits.shippingQueuedDelegationsPerParent)/\(ConcurrencyLimits.shippingToolsPerTurn)")
     }
 }
 """#
@@ -340,42 +380,49 @@ for line in rout.split(separator: "\n") where line.hasPrefix("R ") {
     if kv.count == 2 { r[String(kv[0])] = String(kv[1]) }
 }
 
-print("1. Session slots: 6, sub agent runs exempt, every lease paired")
-check("shipping caps 6 sessions / 3 per parent / 10 queued per parent / 10 tools", r["ship"] == "6/3/10/10")
-check("SessionConcurrencyManager allows 6", r["s.max"] == "6" && r["s.sixRunning"] == "6")
-check("a sub agent run gets a lease that holds no slot, even with all 6 taken", r["s.helperHolds"] == "false" && r["s.helperNotCounted"] == "true")
-check("a 7th conversation waits", r["s.seventhSuspended"] == "true")
+print("1. Session slots: 12, sub agent runs exempt, every lease paired")
+check("shipping caps 12 sessions / 8 per parent / 24 total / 30 queued per parent / 20 tools", r["ship"] == "12/8/24/30/20")
+check("SessionConcurrencyManager allows 12", r["s.max"] == "12" && r["s.twelveRunning"] == "12")
+check("a sub agent run gets a lease that holds no slot, even with all 12 taken", r["s.helperHolds"] == "false" && r["s.helperNotCounted"] == "true")
+check("a 13th conversation waits", r["s.thirteenthSuspended"] == "true")
 check("releasing an exempt lease frees nothing and wakes nobody", r["s.helperReleaseNoop"] == "true")
-check("a real release lets the waiter in", r["s.seventhRuns"] == "true")
+check("a real release lets the waiter in", r["s.thirteenthRuns"] == "true")
 check("cancelled while queued: no lease, no slot leaked or double-freed", r["s.cancelledWhileQueued"] == "true")
 check("every lease returned leaves no slot held", r["s.allReleased"] == "true")
-check("DEBUG override still reaches the session cap", r["s.override"] == "9")
+check("DEBUG override still reaches the session cap", r["s.override"] == "15")
 
-print("\n2. Sub agents: 3 per parent, queue 10 per parent, no head-of-line blocking")
-check("per-parent cap 3, queue cap 10", r["r.cap"] == "3" && r["r.queueCap"] == "10")
-check("a parent with 3 running is full; another parent has all 3 free", r["r.aFull"] == "true" && r["r.bFree"] == "true" && r["r.countA"] == "3")
-check("a parent queues 10, the 11th is refused", r["r.aQueued"] == "10")
+print("\n1b. Global total gate (top-level + sub agent loops)")
+check("total cap override reaches admission", r["t.cap"] == "3" && r["t.shippingCap"] == "24")
+check("a child is admitted under the total, with the free count to match", r["t.childAdmitUnderTotal"] == "true")
+check("at the total, another parent's child is blocked too", r["t.childBlockedAtTotal"] == "true")
+check("a top-level session waits at the total even with slots free", r["t.topWaitsAtTotal"] == "true")
+check("a child freeing capacity wakes the top-level waiter", r["t.topRunsAfterChildFrees"] == "true")
+
+print("\n2. Sub agents: 8 per parent, queue 30 per parent, no head-of-line blocking")
+check("per-parent cap 8, queue cap 30", r["r.cap"] == "8" && r["r.queueCap"] == "30")
+check("a parent with 8 running is full; another parent has all 8 free", r["r.aFull"] == "true" && r["r.bFree"] == "true" && r["r.countA"] == "8")
+check("a parent queues 30, the 31st is refused", r["r.aQueued"] == "30")
 check("another parent still queues when the first is at its queue cap", r["r.bStillQueues"] == "true")
-check("drain starts B's item behind ten of full parent A (no head-of-line block)", r["r.hol.bStarted"] == "true")
+check("drain starts B's item behind thirty of full parent A (no head-of-line block)", r["r.hol.bStarted"] == "true")
 check("…and keeps A's items waiting in order", r["r.hol.aKeptInOrder"] == "true")
 check("one slot freed starts exactly one item - the parent's oldest", r["r.oneFreeOneStart"] == "true" && r["r.aFullAgain"] == "true")
-check("reservations stop two drains in the same gap from over-admitting a parent", r["r.reservedNoOverAdmit"] == "3")
+check("reservations stop two drains in the same gap from over-admitting a parent", r["r.reservedNoOverAdmit"] == "8")
 check("reservations are released when the start returns", r["r.reservationsReleased"] == "true")
 check("a start is not counted against its own reservation", r["r.selfExcluded"] == "true")
 check("releasing a reservation twice is harmless", r["r.releaseIdempotent"] == "true")
 check("DEBUG overrides reach the per-parent caps", r["r.override"] == "true" && r["r.queueOverride"] == "12")
 
 print("\n3. View model cache")
-check("main pool cap 10 (> 6 slots), child pool 10", r["v.softCap"] == "10" && r["v.childCap"] == "10")
-check("6 running conversations + browsing 4 others evicts nothing", r["v.browseNoEvict"] == "true" && r["v.runningKept"] == "true")
-check("an 11th evicts the least recently used IDLE conversation, never a running one", r["v.11thEvictsIdleLRU"] == "true")
+check("main pool cap 16 (> 12 slots), child pool 10", r["v.softCap"] == "16" && r["v.childCap"] == "10")
+check("12 running conversations + browsing 4 others evicts nothing", r["v.browseNoEvict"] == "true" && r["v.runningKept"] == "true")
+check("a 17th evicts the least recently used IDLE conversation, never a running one", r["v.17thEvictsIdleLRU"] == "true")
 check("18 running sub agents live in the child pool and leave the main pool alone", r["v.childrenSeparate"] == "true" && r["v.runningChildrenKept"] == "true")
 check("a vm created while its whole pool is busy is not evicted at birth", r["v.newEntryKept"] == "true")
 check("a child job's session goes to the child pool even from a caller that did not say so", r["v.inferredChild"] == "true")
 check("finished children are swept down to the child cap", r["v.finishedChildrenSwept"] == "true")
 check("…except the one the user is reading", r["v.viewedChildKept"] == "true" && r["v.claimReleased"] == "true")
 check("…and the sweep never touches the main pool", r["v.normalUntouchedBySweep"] == "true")
-check("main cap follows the DEBUG session-slot override (stays above it)", r["v.capFollowsSlots"] == "16")
+check("main cap follows the DEBUG session-slot override (stays above it)", r["v.capFollowsSlots"] == "24")
 
 print("\n4. Wiring")
 let send = source("Agent/Chat/AIChatViewModel+Send.swift")
@@ -396,7 +443,7 @@ check("nothing outside the manager acquires or releases a slot directly",
       && lifecycle.contains("    private func acquireSlot(sessionId: String) async throws {")
       && lifecycle.contains("    private func releaseSlot(sessionId: String) {"))
 check("the exemption is exactly 'this vm runs a sub agent'",
-      send.contains("let exempt = helperConfig != nil") && send.contains("self.isSuspended = !exempt &&"))
+      send.contains("let exempt = helperConfig != nil") && send.contains("self.isSuspended = !exempt && !concurrency.hasCapacityForNewLoop"))
 check("no shipping code still names the old global caps",
       !allSwift.contains("maxConcurrentChildJobs") && !allSwift.contains("maxQueuedDelegations ")
       && !allSwift.contains("LoadTestLimits.sessionSlots ?? 5") && !allSwift.contains("Only 3 run at once"))
@@ -408,7 +455,7 @@ check("delegation admission is per parent and not counted against its own reserv
       && runner.components(separatedBy: "registry.reserveChildStart(key: toolUseId, parent: parentSid)").count - 1 == 2
       && runner.components(separatedBy: "registry.releaseChildStart(key: toolUseId)   // [T-limits-per-parent] counted as running now").count - 1 == 2)
 check("a full per-parent queue refuses with 'NOT queued' (delegation and resume)",
-      runner.contains("more queued. Wait for some to finish, then delegate this task again — it was NOT queued.")
+      runner.contains("delegations queued. Wait for some to finish, then delegate this task again — it was NOT queued.")
       && runner.contains("queued; it was NOT queued - resume it again once some finish"))
 let sched = source("Agent/Jobs/ScheduledJobRunner.swift")
 check("scheduled child-of-current waits for a per-parent slot, reserves it, uses the child pool",
@@ -420,7 +467,7 @@ check("run --id on a full parent returns deferred instead of blocking the CLI",
       sched.contains("return [\"fired\": false, \"deferred\": true, \"session_id\": NSNull()]")
       && source("NativeOffloads/ScheduledOffloadBridge.swift").contains("out[\"deferred\"] = true"))
 check("the delegate tool tells the model the cap is per conversation",
-      source("Agent/Chat/AIChatViewModel+ToolDefinitions.swift").contains("Only \\(AgentJobRegistry.maxChildJobsPerParent) of this conversation's sub agents run at once"))
+      source("Agent/Chat/AIChatViewModel+ToolDefinitions.swift").contains("Only \\(AgentJobRegistry.maxChildJobsPerParent) of this conversation's sub agents run at once (and \\(ConcurrencyLimits.totalAgentLoops) agent loops in total"))
 let rpc = source("Debug/DebugJSONRPC.swift")
 check("debug.loadtest.setLimits keeps its keys and accepts the per-parent aliases",
       rpc.contains("if let v = pick(\"childJobs\") ?? pick(\"childJobsPerParent\") { LoadTestLimits.childJobs = v }")

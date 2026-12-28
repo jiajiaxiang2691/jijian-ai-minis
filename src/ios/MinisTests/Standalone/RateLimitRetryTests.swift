@@ -66,13 +66,26 @@ R("ra.date", RateLimitInfo.parseRetryAfter(fmt.string(from: now.addingTimeInterv
 R("ra.pastDate", RateLimitInfo.parseRetryAfter(fmt.string(from: now.addingTimeInterval(-60)), now: now).map(String.init) ?? "nil")
 R("ra.nil", RateLimitInfo.parseRetryAfter(nil, now: now).map(String.init) ?? "nil")
 R("ra.garbage", RateLimitInfo.parseRetryAfter("soon", now: now).map(String.init) ?? "nil")
+// Huge values clamp instead of trapping Int(Double): 1e30, a 30-digit
+// integer, infinity, and a far-future HTTP date.
+R("ra.huge", RateLimitInfo.parseRetryAfter("1e30", now: now).map(String.init) ?? "nil")
+R("ra.hugeInt", RateLimitInfo.parseRetryAfter("999999999999999999999999999999", now: now).map(String.init) ?? "nil")
+R("ra.inf", RateLimitInfo.parseRetryAfter("inf", now: now).map(String.init) ?? "nil")
+R("ra.nan", RateLimitInfo.parseRetryAfter("nan", now: now).map(String.init) ?? "nil")
+R("ra.farDate", RateLimitInfo.parseRetryAfter("Wed, 21 Oct 9999 07:28:00 GMT", now: now).map(String.init) ?? "nil")
 
-// --- same-model wait
-R("wait.none", RateLimitInfo().sameModelRetryDelay.map(String.init) ?? "nil")
-R("wait.0", RateLimitInfo(retryAfterSeconds: 0).sameModelRetryDelay.map(String.init) ?? "nil")
-R("wait.12", RateLimitInfo(retryAfterSeconds: 12).sameModelRetryDelay.map(String.init) ?? "nil")
-R("wait.30", RateLimitInfo(retryAfterSeconds: 30).sameModelRetryDelay.map(String.init) ?? "nil")
-R("wait.31", RateLimitInfo(retryAfterSeconds: 31).sameModelRetryDelay.map(String.init) ?? "nil")
+// --- same-model wait: Retry-After honoured up to 120 s, beyond = no retry
+R("wait.none1", RateLimitInfo().retryDelay(attempt: 1).map(String.init) ?? "nil")
+R("wait.none3", RateLimitInfo().retryDelay(attempt: 3).map(String.init) ?? "nil")
+R("wait.none9", RateLimitInfo().retryDelay(attempt: 9).map(String.init) ?? "nil")
+R("wait.0", RateLimitInfo(retryAfterSeconds: 0).retryDelay(attempt: 1).map(String.init) ?? "nil")
+R("wait.12", RateLimitInfo(retryAfterSeconds: 12).retryDelay(attempt: 2).map(String.init) ?? "nil")
+R("wait.90", RateLimitInfo(retryAfterSeconds: 90).retryDelay(attempt: 1).map(String.init) ?? "nil")
+R("wait.120", RateLimitInfo(retryAfterSeconds: 120).retryDelay(attempt: 1).map(String.init) ?? "nil")
+R("wait.121", RateLimitInfo(retryAfterSeconds: 121).retryDelay(attempt: 1).map(String.init) ?? "nil")
+R("wait.3600", RateLimitInfo(retryAfterSeconds: 3600).retryDelay(attempt: 1).map(String.init) ?? "nil")
+R("msg.longWait", RateLimitInfo(retryAfterSeconds: 2700, detail: "quota").message)
+R("msg.longWaitH", RateLimitInfo(retryAfterSeconds: 86400).message)
 
 // --- summary + redaction
 R("sum.json", RateLimitInfo.summarize(body: #"{"error":{"message":"Server busy: one generation at a time","type":"rate_limit"}}"#) ?? "nil")
@@ -146,13 +159,21 @@ print("\n1. Retry-After")
 check("delta-seconds", r["ra.secs"] == "12" && r["ra.spaces"] == "7")
 check("a fraction rounds up, a negative is 0", r["ra.fraction"] == "2" && r["ra.negative"] == "0")
 check("an HTTP date is seconds from now; a past date is 0", r["ra.date"] == "20" && r["ra.pastDate"] == "0")
-check("absent or unreadable -> nil", r["ra.nil"] == "nil" && r["ra.garbage"] == "nil")
+check("absent or unreadable -> nil", r["ra.nil"] == "nil" && r["ra.garbage"] == "nil" && r["ra.nan"] == "nil")
+check("huge Retry-After clamps to 7 days, never traps",
+      r["ra.huge"] == "604800" && r["ra.hugeInt"] == "604800" && r["ra.inf"] == "604800" && r["ra.farDate"] == "604800")
 
 print("\n2. Same-model wait (no other model to move to)")
-check("no Retry-After -> the short default, 5 s", r["wait.none"] == "5")
+check("no Retry-After -> the 5/10/20/40/60 ladder", r["wait.none1"] == "5" && r["wait.none3"] == "20" && r["wait.none9"] == "60")
 check("Retry-After 0 -> 1 s (never a zero wait)", r["wait.0"] == "1")
-check("Retry-After up to 30 s is honoured", r["wait.12"] == "12" && r["wait.30"] == "30")
-check("Retry-After over 30 s -> no retry (it would only be refused again)", r["wait.31"] == "nil")
+check("Retry-After up to 120 s is honoured exactly (not capped at 60)",
+      r["wait.12"] == "12" && r["wait.90"] == "90" && r["wait.120"] == "120")
+check("Retry-After over 120 s -> no retry (it would only be refused again)",
+      r["wait.121"] == "nil" && r["wait.3600"] == "nil")
+check("the long-wait message names the wait and that it was not retried",
+      (r["msg.longWait"] ?? "").contains("retry after about 45 min")
+      && (r["msg.longWait"] ?? "").contains("not retried")
+      && (r["msg.longWaitH"] ?? "").contains("retry after about 24 h"))
 
 print("\n3. Server summary")
 check("the JSON error message, not the envelope", r["sum.json"] == "Server busy: one generation at a time")
