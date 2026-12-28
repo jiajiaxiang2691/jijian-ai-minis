@@ -49,9 +49,23 @@ private class RemoteHostClient {
     private var sessionId: String = ""
     private var canvasBmp: Bitmap? = null
 
+    /**
+     * Bumped on every connect/disconnect. WebSocket callbacks capture the
+     * generation they belong to and drop their events once it moves on, so
+     * a socket from the previous host cannot write state for the new one.
+     */
+    @Volatile private var generation: Int = 0
+
     private fun wsBase() = base.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
 
     suspend fun connect(rawUrl: String, token: String, password: String): Boolean = withContext(Dispatchers.IO) {
+        // Switching hosts (or reconnecting): cancel the old sockets and
+        // drop everything that belonged to the old host before starting.
+        generation++
+        mux?.cancel(); screenWs?.cancel()
+        mux = null; screenWs = null
+        sessionId = ""
+        canvasBmp = null
         var url = rawUrl.trim().trimEnd('/')
         var tok = token.trim()
         if (url.contains("token=")) {
@@ -89,10 +103,12 @@ private class RemoteHostClient {
     }
 
     private fun openMux() {
+        val gen = generation
         val req = Request.Builder().url(wsBase() + "/api/remote.mux")
             .header("Cookie", cookie).build()
         mux = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                if (gen != generation) return
                 val id = UUID.randomUUID().toString()
                 ws.send(JSONObject().put("type", "open").put("streamId", id)
                     .put("endpoint", "\$events")
@@ -100,6 +116,7 @@ private class RemoteHostClient {
                 onState("已连接（等待 ready）")
             }
             override fun onMessage(ws: WebSocket, text: String) {
+                if (gen != generation) return
                 onLog(text.take(500))
                 val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
                 val value = obj.optJSONObject("value") ?: return
@@ -107,9 +124,11 @@ private class RemoteHostClient {
                 extractText(value)?.let { if (it.isNotBlank()) onReply(it) }
             }
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (gen != generation) return
                 onState("连接断开：${t.message ?: "未知错误"}")
             }
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (gen != generation) return
                 onState("已断开")
             }
         })
@@ -171,13 +190,18 @@ private class RemoteHostClient {
     }
 
     fun openScreen(bot: String) {
-        screenWs?.close(1000, null)
+        val gen = generation
+        screenWs?.cancel()
         val req = Request.Builder()
             .url(wsBase() + "/ws/screens/" + URLEncoder.encode(bot, "UTF-8") + "/stream?bin=1&fmt=webp")
             .header("Cookie", cookie).build()
         screenWs = http.newWebSocket(req, object : WebSocketListener() {
-            override fun onMessage(ws: WebSocket, bytes: ByteString) { decodeDsh1(bytes.toByteArray()) }
+            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                if (gen != generation) return
+                decodeDsh1(bytes.toByteArray())
+            }
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (gen != generation) return
                 onLog("虚拟屏连接失败：${t.message}")
             }
         })
@@ -190,12 +214,12 @@ private class RemoteHostClient {
         if (magic != "DSH1") return
         val headerLen = (data[4].toInt() and 0xFF) or ((data[5].toInt() and 0xFF) shl 8) or
             ((data[6].toInt() and 0xFF) shl 16) or ((data[7].toInt() and 0xFF) shl 24)
-        if (headerLen <= 0 || 8 + headerLen > data.size) return
+        if (headerLen <= 0 || 8L + headerLen.toLong() > data.size.toLong()) return
         val header = runCatching {
             JSONObject(String(data, 8, headerLen, Charsets.UTF_8))
         }.getOrNull() ?: return
         val w = header.optInt("w"); val h = header.optInt("h")
-        if (w <= 0 || h <= 0) return
+        if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return
         var bmp = canvasBmp
         if (bmp == null || bmp.width != w || bmp.height != h || header.optBoolean("full")) {
             bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -207,17 +231,26 @@ private class RemoteHostClient {
         for (i in 0 until tiles.length()) {
             val t = tiles.optJSONObject(i) ?: continue
             val o = t.optInt("o"); val l = t.optInt("l")
-            if (l <= 0 || payloadStart + o + l > data.size) continue
+            val tx = t.optInt("x"); val ty = t.optInt("y")
+            val tw = t.optInt("w"); val th = t.optInt("h")
+            // Negative offset/length or a tile hanging off the canvas is a
+            // malformed frame: skip it. Bounds in Long so a crafted
+            // o/l near Int.MAX_VALUE cannot overflow past the check.
+            if (o < 0 || l <= 0) continue
+            if (payloadStart.toLong() + o.toLong() + l.toLong() > data.size.toLong()) continue
+            if (tx < 0 || ty < 0 || tw <= 0 || th <= 0) continue
+            if (tx.toLong() + tw.toLong() > w.toLong() || ty.toLong() + th.toLong() > h.toLong()) continue
             val tile = BitmapFactory.decodeByteArray(data, payloadStart + o, l) ?: continue
-            canvas.drawBitmap(tile, null,
-                Rect(t.optInt("x"), t.optInt("y"), t.optInt("x") + t.optInt("w"), t.optInt("y") + t.optInt("h")), null)
+            canvas.drawBitmap(tile, null, Rect(tx, ty, tx + tw, ty + th), null)
         }
         onScreen(bmp.copy(Bitmap.Config.ARGB_8888, false))
     }
 
     fun disconnect() {
-        mux?.close(1000, null); screenWs?.close(1000, null)
+        generation++
+        mux?.cancel(); screenWs?.cancel()
         mux = null; screenWs = null; sessionId = ""
+        canvasBmp = null
         onState("已断开")
     }
 }
@@ -238,10 +271,21 @@ fun RemoteHostScreen(onBack: () -> Unit) {
     val logs = remember { mutableStateListOf<String>() }
     val client = remember { RemoteHostClient() }
     val scope = rememberCoroutineScope()
-    client.onState = { status = it }
-    client.onLog = { logs.add(0, it); if (logs.size > 50) logs.removeAt(logs.lastIndex) }
-    client.onReply = { reply += it }
-    client.onScreen = { screen = it }
+    // Client callbacks fire on OkHttp/IO threads; Compose snapshot state is
+    // only mutated on the main thread.
+    client.onState = { v -> scope.launch(Dispatchers.Main) { status = v } }
+    client.onLog = { v ->
+        scope.launch(Dispatchers.Main) {
+            logs.add(0, v); if (logs.size > 50) logs.removeAt(logs.lastIndex)
+        }
+    }
+    client.onReply = { v -> scope.launch(Dispatchers.Main) { reply += v } }
+    client.onScreen = { v -> scope.launch(Dispatchers.Main) { screen = v } }
+    // Leaving the page tears both WebSockets down instead of leaking them
+    // (and their callbacks into a dead composition).
+    DisposableEffect(client) {
+        onDispose { client.disconnect() }
+    }
 
     Scaffold(topBar = {
         TopAppBar(title = { Text("远程主机") }, navigationIcon = {
