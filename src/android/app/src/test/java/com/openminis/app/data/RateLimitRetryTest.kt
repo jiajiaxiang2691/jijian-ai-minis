@@ -31,12 +31,15 @@ class RateLimitRetryTest {
         assertNull(RateLimitText.parseRetryAfter("soon", now))
     }
 
-    @Test fun `the same model waits Retry-After up to 30 s, else 5 s, and not at all past 30 s`() {
+    @Test fun `the same model waits Retry-After up to 120 s, else 5 s, and not at all past 120 s`() {
         assertEquals(5, LLMError.RateLimited().sameModelRetryDelaySec)
         assertEquals(1, LLMError.RateLimited(retryAfterSec = 0).sameModelRetryDelaySec)
         assertEquals(12, LLMError.RateLimited(retryAfterSec = 12).sameModelRetryDelaySec)
-        assertEquals(30, LLMError.RateLimited(retryAfterSec = 30).sameModelRetryDelaySec)
-        assertNull(LLMError.RateLimited(retryAfterSec = 31).sameModelRetryDelaySec)
+        assertEquals(120, LLMError.RateLimited(retryAfterSec = 120).sameModelRetryDelaySec)
+        assertNull(LLMError.RateLimited(retryAfterSec = 121).sameModelRetryDelaySec)
+        assertTrue(
+            LLMError.RateLimited(retryAfterSec = 300).message.contains("wait 300 s"),
+        )
     }
 
     @Test fun `the server's words are summarized and secrets redacted`() {
@@ -84,10 +87,11 @@ class RateLimitRetryTest {
         assertEquals("Rate limited", bare.fallbackReason)
     }
 
-    @Test fun `429 backoff honours Retry-After capped at 60, else 5-10-20-40-60`() {
+    @Test fun `429 backoff honours Retry-After up to 120 s, past that no retry, else 5-10-20-40-60`() {
         assertEquals(listOf(5, 10, 20, 40, 60), (1..5).map { LLMError.RateLimited().retryDelaySec(it) })
         assertEquals(12, LLMError.RateLimited(retryAfterSec = 12).retryDelaySec(3))
-        assertEquals(60, LLMError.RateLimited(retryAfterSec = 300).retryDelaySec(1))
+        assertEquals(90, LLMError.RateLimited(retryAfterSec = 90).retryDelaySec(1))
+        assertNull(LLMError.RateLimited(retryAfterSec = 300).retryDelaySec(1))
         assertEquals(1, LLMError.RateLimited(retryAfterSec = 0).retryDelaySec(1))
     }
 
