@@ -158,7 +158,7 @@ object SessionConcurrencyManager {
         var waiter: Waiter? = null
         synchronized(this) { _suspendedSessions.value = _suspendedSessions.value + sessionId }
         try {
-            suspendCancellableCoroutine { cont ->
+            suspendCancellableCoroutine<Unit> { cont ->
                 val w = Waiter(sessionId, cont)
                 waiter = w
                 // Re-check under the lock that guards the queue: a release
