@@ -2061,11 +2061,17 @@ class ChatViewModel(
      * MaxTokensDowngrade.MAX_STEPS). Read by dynamicMaxTokens, so the
      * lowered value also governs the NEXT agent-loop round instead of
      * re-asking the rejected number every round. In memory only, keyed by
-     * model id; the 429 retry budget is separate and untouched. Mirrors
-     * iOS AIChatViewModel.maxTokensDowngradeOverrides.
+     * provider instance + model id (see [maxTokensDowngradeKey]): the same
+     * model id behind another instance/relay has its own limit and must
+     * not inherit this one's step-down. The 429 retry budget is separate
+     * and untouched. Mirrors iOS AIChatViewModel.maxTokensDowngradeOverrides.
      */
     private val maxTokensDowngradeOverrides = HashMap<String, Int>()
     private val maxTokensDowngradeSteps = HashMap<String, Int>()
+
+    /** Downgrade-memory key: this provider instance serving this model. */
+    private fun maxTokensDowngradeKey(provider: LLMProvider): String =
+        "${provider.routingIdentityKey}|${provider.model.id}"
 
     private val trimOffloader = ContextTrimPlanner.Offloader { content, toolId, toolName ->
         // [PAR-261111-04] The sandbox the tools read: a sub agent's parent's.
@@ -2091,7 +2097,7 @@ class ChatViewModel(
         val maxOut = if (provider != null && model != null) {
             minOf(
                 GLOBAL_MAX_TOKENS_CEILING, provider.effectiveMaxOutputTokens(model),
-                maxTokensDowngradeOverrides[model.id] ?: Int.MAX_VALUE,
+                maxTokensDowngradeOverrides[maxTokensDowngradeKey(provider)] ?: Int.MAX_VALUE,
             )
         } else {
             128_000
@@ -11342,7 +11348,7 @@ class ChatViewModel(
         // later request too (applyMaxTokensDowngrade), not just the retry.
         // Keyed by the PROVIDER's model: that is the model the request (and
         // any rejection of it) actually names, even mid-fallback.
-        val downgradeCap = maxTokensDowngradeOverrides[provider.model.id] ?: Int.MAX_VALUE
+        val downgradeCap = maxTokensDowngradeOverrides[maxTokensDowngradeKey(provider)] ?: Int.MAX_VALUE
         val model = currentModel ?: return minOf(
             GLOBAL_MAX_TOKENS_CEILING, provider.defaultMaxOutputTokens, downgradeCap,
         )
@@ -11396,16 +11402,18 @@ class ChatViewModel(
      */
     private fun applyMaxTokensDowngrade(
         error: com.openminis.app.data.model.LLMError.ProviderError,
-        modelId: String,
+        provider: LLMProvider,
         sentMaxTokens: Int,
     ): Int? {
-        val steps = maxTokensDowngradeSteps[modelId] ?: 0
+        val modelId = provider.model.id
+        val key = maxTokensDowngradeKey(provider)
+        val steps = maxTokensDowngradeSteps[key] ?: 0
         if (steps >= com.openminis.app.data.model.MaxTokensDowngrade.MAX_STEPS) return null
         val next = com.openminis.app.data.model.MaxTokensDowngrade.nextTokens(
             error.detail, sentMaxTokens, error.httpStatus,
         ) ?: return null
-        maxTokensDowngradeOverrides[modelId] = next
-        maxTokensDowngradeSteps[modelId] = steps + 1
+        maxTokensDowngradeOverrides[key] = next
+        maxTokensDowngradeSteps[key] = steps + 1
         AppLogger.warning(
             TAG,
             "max_tokens rejected for $modelId at $sentMaxTokens; stepping down to $next " +
@@ -13377,7 +13385,7 @@ class ChatViewModel(
                         // the downstream tool-result join all key on the
                         // same value (matches the rename applied at start).
                         val toolCompleteId = dedupeToolCompleteId(chunk.id)
-                        android.util.Log.d("ToolChain[VM]", "[turn=$turn] ToolCallComplete id=$toolCompleteId name=${chunk.name} args=${chunk.args.toString().take(300)}")
+                        android.util.Log.d("ToolChain[VM]", "[turn=$turn] ToolCallComplete id=$toolCompleteId name=${chunk.name} argsLen=${chunk.args.toString().length}")
                         toolCalls.add(Triple(toolCompleteId, chunk.name, chunk.args))
                         // [T-android-gemini3-thoughtsig / #179] Stash the Gemini
                         // 3.x thought signature keyed by the (deduped) tool call id.
@@ -13783,7 +13791,7 @@ class ChatViewModel(
                     // the next round asks the lowered value.
                     if (overflowErr != null) {
                         val downgraded = applyMaxTokensDowngrade(
-                            overflowErr, currentProvider.model.id, lastSentMaxTokens,
+                            overflowErr, currentProvider, lastSentMaxTokens,
                         )
                         if (downgraded != null && turnTextSb.isEmpty() && toolCalls.isEmpty()) {
                             turnTextSb.setLength(0)
@@ -13912,7 +13920,7 @@ class ChatViewModel(
                     // empty, keeps behaving exactly as before); once it is
                     // drained we re-derive rather than give up.
                     // [FIX-261029-08] A 429 that the server allows to retry
-                    // soon (Retry-After up to 30 s, or none) gets one waited
+                    // soon (Retry-After up to 120 s, or none) gets one waited
                     // retry on the same model when there is nowhere to move
                     // to. A session bound to one model (no group) counts as
                     // that too, before its default-group route below: the
@@ -13922,7 +13930,8 @@ class ChatViewModel(
                     // back as before.
                     val limited = (actual as? com.openminis.app.data.model.LLMError.RateLimited)?.withCause(retryCause)
                     // [T-429-backoff] Up to 5 waited retries on the same model
-                    // (Retry-After capped at 60 s, else 5/10/20/40/60 s), but
+                    // (the server's Retry-After up to 120 s, else 5/10/20/40/60 s; past
+                    // 120 s there is no automatic retry), but
                     // only when this attempt produced no text/tool calls yet:
                     // re-sending a round that already streamed output could
                     // duplicate tool execution.
@@ -13993,7 +14002,11 @@ class ChatViewModel(
                         // on B that one 1s retry would have survived burned B
                         // instead. iOS gives each entry its own ladder.
                         retryAttempt = 0
-                        rateLimitRetryCount = 0 // [T-429-backoff] fresh budget per member
+                        // [T-429-backoff] The 429 budget is NOT reset here:
+                        // it is shared by the whole turn across group
+                        // members. Resetting it per member multiplied the
+                        // waited retries (5 per member) against endpoints
+                        // that had just said "slow down".
                         // [T-fallback-respects-user-switch] The fallback is this
                         // turn's business; the session binding is the user's. If
                         // selectEntry swapped the class-level provider while this
@@ -14040,7 +14053,7 @@ class ChatViewModel(
                         // name what made the request a re-send, and retry the
                         // same model once after the server's Retry-After (up to
                         // 30 s, else 5 s) instead of failing - iOS / Windows
-                        // do the same. A Retry-After over 30 s fails at once.
+                        // do the same. A Retry-After over 120 s fails at once.
                         if (limited != null && limitedWait != null) {
                             rateLimitRetryCount += 1
                             retryCause = limited
