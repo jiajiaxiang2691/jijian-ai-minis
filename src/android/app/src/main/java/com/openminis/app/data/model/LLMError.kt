@@ -41,13 +41,20 @@ sealed class LLMError(message: String, cause: Throwable? = null) : Exception(mes
 
         /**
          * [T-429-backoff] Wait before same-model retry [attempt] (1-based)
-         * after this 429: the server's Retry-After when it sends one
-         * (capped at 60 s), otherwise the 5/10/20/40/60 s ladder. Relay
-         * endpoints cap pending requests per key and the agent loop sends
-         * tool rounds back to back, so one retry was not enough.
+         * after this 429: the server's Retry-After when it sends one,
+         * otherwise the 5/10/20/40/60 s ladder. Relay endpoints cap pending
+         * requests per key and the agent loop sends tool rounds back to
+         * back, so one retry was not enough.
+         *
+         * A Retry-After past [RateLimitText.MAX_SAME_MODEL_WAIT_SEC] returns
+         * null: no automatic retry. Retrying earlier than the server asked
+         * (the old behaviour capped the wait at 60 s) only earns another 429
+         * and burns quota; the error surfaces at once and names the wait.
          */
-        fun retryDelaySec(attempt: Int): Int {
-            retryAfterSec?.let { return it.coerceIn(1, 60) }
+        fun retryDelaySec(attempt: Int): Int? {
+            retryAfterSec?.let {
+                return if (it <= RateLimitText.MAX_SAME_MODEL_WAIT_SEC) maxOf(1, it) else null
+            }
             val idx = attempt.coerceIn(1, RateLimitText.BACKOFF_SEC.size) - 1
             return RateLimitText.BACKOFF_SEC[idx]
         }
@@ -179,8 +186,9 @@ sealed class LLMError(message: String, cause: Throwable? = null) : Exception(mes
  * iOS `RateLimitInfo` and Windows `minis_core::RateLimitInfo`.
  */
 object RateLimitText {
-    /** The longest Retry-After the same model is retried after. */
-    const val MAX_SAME_MODEL_WAIT_SEC = 30
+    /** The longest Retry-After the same model is retried after. Past this
+     *  the 429 surfaces at once instead of being retried early. */
+    const val MAX_SAME_MODEL_WAIT_SEC = 120
     /** The wait when the server sends no Retry-After. */
     const val DEFAULT_SAME_MODEL_WAIT_SEC = 5
     /** [T-429-backoff] Same-model retries after a 429 before giving up. */
@@ -195,8 +203,14 @@ object RateLimitText {
             if (detail != null) append(": $detail")
         }
         // A cause that ends a sentence would read "answering.; the retry".
-        return if (priorCause != null) "${priorCause.trimEnd { it == '.' || it == '。' || it.isWhitespace() }}; the retry was rate limited ($status)"
+        val base = if (priorCause != null) "${priorCause.trimEnd { it == '.' || it == '。' || it.isWhitespace() }}; the retry was rate limited ($status)"
         else "Rate limited — please try again later ($status)"
+        // Past the automatic-retry ceiling there is no countdown coming:
+        // say how long the server asked for, in plain terms.
+        return if (retryAfterSec != null && retryAfterSec > MAX_SAME_MODEL_WAIT_SEC) {
+            "$base — the server asked to wait $retryAfterSec s, so this was not retried automatically; " +
+                "try again in about ${retryAfterSec / 60} min"
+        } else base
     }
 
     /**
