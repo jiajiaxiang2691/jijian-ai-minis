@@ -22,6 +22,9 @@ final class RemoteHostClient: ObservableObject {
     private var sessionId = ""
     private var canvas: CGContext?
     private var canvasSize = CGSize.zero
+    /// Bumped on every connect/disconnect so a superseded connect's async
+    /// credential exchange cannot open a mux over the newer connection.
+    private var connectGeneration = 0
 
     private func log(_ s: String) {
         logs.insert(String(s.prefix(500)), at: 0)
@@ -29,32 +32,63 @@ final class RemoteHostClient: ObservableObject {
     }
 
     func connect(rawUrl: String, token: String, password: String) async {
+        // Reconnecting replaces the old connection outright: cancel both
+        // sockets and drop the old session/cookie/canvas first, so frames
+        // or a session id from the previous host can never leak into this
+        // one. The generation bump also strands any connect still in its
+        // credential exchange below.
+        connectGeneration += 1
+        let generation = connectGeneration
+        mux?.cancel(with: .normalClosure, reason: nil)
+        screenTask?.cancel(with: .normalClosure, reason: nil)
+        mux = nil
+        screenTask = nil
+        sessionId = ""
+        cookie = ""
+        canvas = nil
+        canvasSize = .zero
+        screen = nil
+
         var url = rawUrl.trimmingCharacters(in: .whitespaces)
         while url.hasSuffix("/") { url.removeLast() }
         var tok = token.trimmingCharacters(in: .whitespaces)
         if let r = url.range(of: "token=") {
-            tok = String(url[r.upperBound...]).components(separatedBy: "&").first?
-                .components(separatedBy: "#").first ?? tok
-            url = String(url[..<url.range(of: "?")!.lowerBound])
-            while url.hasSuffix("/") { url.removeLast() }
+            // The address may carry the token with no "?" at all
+            // ("host:3080/token=…" pasted without its query marker) - cut
+            // at the "?" when there is one before the token, else at the
+            // token itself. Never force-unwrap the "?".
+            let rawTok = String(url[r.upperBound...]).components(separatedBy: "&").first?
+                .components(separatedBy: "#").first ?? ""
+            if !rawTok.isEmpty {
+                tok = rawTok.removingPercentEncoding ?? rawTok
+            }
+            if let q = url.range(of: "?"), q.lowerBound < r.lowerBound {
+                url = String(url[..<q.lowerBound])
+            } else {
+                url = String(url[..<r.lowerBound])
+            }
+            while let last = url.last, "/?&#".contains(last) { url.removeLast() }
         }
         if !url.hasPrefix("http") { url = "http://" + url }
         base = url
         status = "连接中…"
-        cookie = ""
         if !password.isEmpty, let u = URL(string: base + "/__dsh/connect") {
             var req = URLRequest(url: u)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["password": password])
-            await harvest(req)
+            await harvest(req, generation: generation)
         }
+        guard generation == connectGeneration else { return }
         if cookie.isEmpty && !tok.isEmpty {
             let enc = tok.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? tok
             if let u = URL(string: base + "/?token=" + enc) {
-                await harvest(URLRequest(url: u))
+                await harvest(URLRequest(url: u), generation: generation)
             }
         }
+        // A newer connect (or a disconnect) superseded this one while the
+        // credential exchange was in flight: its state wins.
+        guard generation == connectGeneration else { return }
         if cookie.isEmpty {
             status = "凭证兑换失败：没拿到 dsh-auth cookie"
             return
@@ -62,12 +96,15 @@ final class RemoteHostClient: ObservableObject {
         openMux()
     }
 
-    private func harvest(_ req: URLRequest) async {
+    private func harvest(_ req: URLRequest, generation: Int) async {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies = false
         let session = URLSession(configuration: cfg)
         guard let (_, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse else { return }
+              let http = resp as? HTTPURLResponse,
+              // A superseded connect's cookie must not land on the newer
+              // connection (it belongs to the previous host).
+              generation == connectGeneration else { return }
         for (k, v) in http.allHeaderFields where (k as? String)?.lowercased() == "set-cookie" {
             let s = "\(v)"
             if s.hasPrefix("dsh-auth-") { cookie = String(s.split(separator: ";").first ?? "") }
@@ -102,7 +139,9 @@ final class RemoteHostClient: ObservableObject {
     private func receiveLoop(_ task: URLSessionWebSocketTask) {
         task.receive { [weak self] result in
             Task { @MainActor in
-                guard let self else { return }
+                // A cancelled predecessor's failure must not overwrite the
+                // status of the connection that replaced it.
+                guard let self, self.mux === task else { return }
                 switch result {
                 case .failure(let e):
                     self.status = "连接断开：\(e.localizedDescription)"
@@ -184,7 +223,7 @@ final class RemoteHostClient: ObservableObject {
     private func screenLoop(_ task: URLSessionWebSocketTask) {
         task.receive { [weak self] result in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.screenTask === task else { return }
                 switch result {
                 case .failure(let e):
                     self.log("虚拟屏连接失败：\(e.localizedDescription)")
@@ -221,13 +260,19 @@ final class RemoteHostClient: ObservableObject {
         for t in (header["tiles"] as? [[String: Any]] ?? []) {
             let o = t["o"] as? Int ?? 0
             let l = t["l"] as? Int ?? 0
-            guard l > 0, payloadStart + o + l <= data.count,
+            // Offset/length come from the wire: a negative offset or a
+            // length that overflows the addition would trap or read
+            // outside the frame. Compare by subtraction against what is
+            // actually left instead of summing untrusted values.
+            let payloadBytes = data.count - payloadStart
+            guard o >= 0, l > 0, o <= payloadBytes, l <= payloadBytes - o,
                   let img = UIImage(data: data.subdata(in: (payloadStart + o)..<(payloadStart + o + l))),
                   let cg = img.cgImage else { continue }
             let x = t["x"] as? Int ?? 0
             let y = t["y"] as? Int ?? 0
             let tw = t["w"] as? Int ?? img.size.width.roundedInt
             let th = t["h"] as? Int ?? img.size.height.roundedInt
+            guard x >= 0, y >= 0, tw > 0, th > 0 else { continue }
             // CGContext 原点在左下，瓦片坐标原点在左上，需翻转 y。
             ctx.draw(cg, in: CGRect(x: x, y: h - y - th, width: tw, height: th))
         }
@@ -235,11 +280,20 @@ final class RemoteHostClient: ObservableObject {
     }
 
     func disconnect() {
+        connectGeneration += 1
         mux?.cancel(with: .normalClosure, reason: nil)
         screenTask?.cancel(with: .normalClosure, reason: nil)
         mux = nil
         screenTask = nil
+        // No credential or session survives a disconnect: a later
+        // sendMessage/openScreen must not reuse the old host's cookie,
+        // base URL or session id.
+        cookie = ""
+        base = ""
         sessionId = ""
+        canvas = nil
+        canvasSize = .zero
+        screen = nil
         status = "已断开"
     }
 }
