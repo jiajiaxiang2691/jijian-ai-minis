@@ -19,6 +19,16 @@ interface LLMProvider {
     var model: LLMModel
 
     /**
+     * Identity of THIS provider instance (instance id and/or base URL) for
+     * per-endpoint learned state — endpoint routing memory, max_tokens
+     * step-downs. Two instances serving the same model id through different
+     * accounts or relays must not share lessons: one relay's limit or API
+     * refusal says nothing about the other's. Default is just [name];
+     * providers with a base URL / instance id override it.
+     */
+    val routingIdentityKey: String get() = name
+
+    /**
      * Effective max output tokens ceiling for the given model.
      * Priority: model.maxOutputTokens > provider-level default.
      * Used as the upper bound in dynamicMaxTokens().
