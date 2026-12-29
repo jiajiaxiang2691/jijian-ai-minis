@@ -162,6 +162,36 @@ final class OpenAIProvider: LLMProvider {
     /// request builders stay free of provider-specific branching.
     var perRequestHeaders: (@Sendable ([String: Any]) -> [String: String])?
 
+    /// When true, a NON-OAuth Responses request (custom base + API key, i.e. the
+    /// "Responses API (v3)" provider type) is dressed in the same client
+    /// fingerprint the Codex OAuth path uses: `Version`, `User-Agent`,
+    /// `Originator` and `Openai-Beta: responses=experimental`. Relays that gate
+    /// `/v1/responses` on "is this the official interactive coding client"
+    /// answer 403 `client_not_allowed` to a bare `Authorization` header, and
+    /// this is the only seam that makes the two shapes indistinguishable.
+    ///
+    /// Off by default: an ordinary third-party Responses endpoint is unaffected.
+    var forceCodexClientFingerprint: Bool = false
+
+    /// Apply the Codex client fingerprint headers to `request`. Two callers:
+    /// the Codex OAuth branch (always) and a non-OAuth Responses request when
+    /// `forceCodexClientFingerprint` is set. Never touches `Authorization`.
+    ///
+    /// `prompt_cache_key` is mirrored into `Session_id` / `Conversation_id` when
+    /// present — the ChatGPT backend keys prompt cache on those headers rather
+    /// than the body field, and a relay that proxies the backend expects the
+    /// same shape.
+    func applyCodexClientFingerprintHeaders(to request: inout URLRequest, body: [String: Any]?) {
+        request.setValue(Self.codexClientVersion, forHTTPHeaderField: "Version")
+        request.setValue("responses=experimental", forHTTPHeaderField: "Openai-Beta")
+        request.setValue("codex_cli_rs/\(Self.codexClientVersion) (iOS; arm64)", forHTTPHeaderField: "User-Agent")
+        request.setValue("codex_cli_rs", forHTTPHeaderField: "Originator")
+        if let cacheKey = body?["prompt_cache_key"] as? String, !cacheKey.isEmpty {
+            request.setValue(cacheKey, forHTTPHeaderField: "Session_id")
+            request.setValue(cacheKey, forHTTPHeaderField: "Conversation_id")
+        }
+    }
+
     /// [T-model-use-image-passthrough GH#62] Arbitrary extra fields merged into the
     /// /images/generations JSON body, so `minis-model-use` can pass provider-specific
     /// params our fixed schema never modeled (e.g. Volcengine Seedream's `image` for
@@ -785,11 +815,18 @@ final class OpenAIProvider: LLMProvider {
         // bridged through the stream the same way. The official API-key
         // endpoint (no custom base) keeps the plain POST.
         if isCodexOAuthBackend || (!useChat && customBaseURL != nil) {
-            return try await sendMessageViaStream(
+            // [T-ios-responses-bridge-loop] Lock the bridged stream to the
+            // Responses shape. `sendMessageViaStream` -> `streamMessage` ->
+            // `streamMessageOnce` re-reads `usesChatCompletionsAPI`; on a
+            // custom-base Responses instance that returns `!learned` == false,
+            // which re-entered this exact branch forever (stack overflow, no
+            // request ever sent). `useChat` is false here, so pass it through.
+            return try await sendMessageViaStreamLocked(
                 messages: messages,
                 systemPrompt: systemPrompt,
                 maxTokens: maxTokens,
-                temperature: temperature
+                temperature: temperature,
+                forceChatShape: useChat
             )
         }
 
@@ -834,14 +871,34 @@ final class OpenAIProvider: LLMProvider {
         maxTokens: Int,
         temperature: Double?
     ) async throws -> LLMResponse {
-        var text = ""
-        var stopReason: String?
-        var usage: LLMUsage?
-        let stream = try await streamMessage(
+        try await sendMessageViaStreamLocked(
             messages: messages,
             systemPrompt: systemPrompt,
             maxTokens: maxTokens,
-            temperature: temperature
+            temperature: temperature,
+            forceChatShape: nil
+        )
+    }
+
+    /// [T-ios-responses-bridge-loop] Same bridge, with the API shape pinned so
+    /// the re-entrant stream path cannot re-read a learned/configured route and
+    /// dispatch back into `sendMessage`.
+    private func sendMessageViaStreamLocked(
+        messages: [LLMMessage],
+        systemPrompt: String?,
+        maxTokens: Int,
+        temperature: Double?,
+        forceChatShape: Bool?
+    ) async throws -> LLMResponse {
+        var text = ""
+        var stopReason: String?
+        var usage: LLMUsage?
+        let stream = try await streamMessageLocked(
+            messages: messages,
+            systemPrompt: systemPrompt,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            forceChatShape: forceChatShape
         )
         for try await chunk in stream {
             switch chunk {
@@ -852,6 +909,34 @@ final class OpenAIProvider: LLMProvider {
             }
         }
         return LLMResponse(text: text, stopReason: stopReason, usage: usage)
+    }
+
+    /// [T-ios-responses-bridge-loop] Shape-pinned variant of `streamMessage`.
+    /// `nil` keeps the configured/learned route; a value forces it for both the
+    /// first attempt and the endpoint-mismatch re-send.
+    private func streamMessageLocked(
+        messages: [LLMMessage],
+        systemPrompt: String?,
+        maxTokens: Int,
+        temperature: Double?,
+        forceChatShape: Bool?
+    ) async throws -> AsyncThrowingStream<LLMStreamChunk, Error> {
+        do {
+            return try await streamMessageOnce(
+                messages: messages, systemPrompt: systemPrompt,
+                maxTokens: maxTokens, temperature: temperature,
+                forceChatShape: forceChatShape)
+        } catch let first as EndpointMismatchRetry {
+            do {
+                return try await streamMessageOnce(
+                    messages: messages, systemPrompt: systemPrompt,
+                    maxTokens: maxTokens, temperature: temperature,
+                    forceChatShape: forceChatShape.map { !$0 })
+            } catch is EndpointMismatchRetry {
+                forgetLearnedEndpoint()
+                throw first.original
+            }
+        }
     }
 
     func streamMessage(
@@ -883,16 +968,18 @@ final class OpenAIProvider: LLMProvider {
         messages: [LLMMessage],
         systemPrompt: String?,
         maxTokens: Int,
-        temperature: Double?
+        temperature: Double?,
+        forceChatShape: Bool? = nil
     ) async throws -> AsyncThrowingStream<LLMStreamChunk, Error> {
-        let useChat = usesChatCompletionsAPI
+        let useChat = forceChatShape ?? usesChatCompletionsAPI
         let serialized = messages.map { useChat ? Self.openAIMessageDict($0) : Self.responsesAPIMessageDict($0) }
         let request = try await buildRequest(
             systemPrompt: systemPrompt,
             messages: serialized,
             tools: nil,
             maxTokens: maxTokens,
-            stream: true
+            stream: true,
+            forceChatShape: forceChatShape
         )
 
         // [T-ios-stream-connection-reuse] Own session for this stream; see
@@ -1213,6 +1300,12 @@ final class OpenAIProvider: LLMProvider {
             request = URLRequest(url: url)
             let token = try await getToken()
             applyKeyAuth(&request, token: token)
+            // Relay-gated Responses endpoint: present the same client shape the
+            // Codex OAuth path does, so a `/v1/responses` gate on the upstream
+            // sees an official coding client rather than a bare bearer token.
+            if forceCodexClientFingerprint {
+                applyCodexClientFingerprintHeaders(to: &request, body: body)
+            }
         } else {
             // [T-ios-azure-openai] Azure chat-completions variant.
             if isAzure, let azure = azureURL(path: "/chat/completions") {
@@ -1373,9 +1466,14 @@ final class OpenAIProvider: LLMProvider {
         messages: [[String: Any]],
         tools: [[String: Any]]?,
         maxTokens: Int,
-        stream: Bool
+        stream: Bool,
+        forceChatShape: Bool? = nil
     ) async throws -> URLRequest {
-        if usesChatCompletionsAPI {
+        // [T-ios-responses-bridge-loop] `sendMessageViaStream` re-enters this
+        // builder for a non-streaming call on a Responses endpoint; without an
+        // explicit shape the `usesChatCompletionsAPI` re-read would hand the
+        // work straight back to the streaming path and loop forever.
+        if forceChatShape ?? usesChatCompletionsAPI {
             return try await buildChatCompletionsRequest(
                 systemPrompt: systemPrompt,
                 messages: messages,
@@ -1535,6 +1633,12 @@ final class OpenAIProvider: LLMProvider {
             if let accountId = codexAccountId {
                 request.setValue(accountId, forHTTPHeaderField: "Chatgpt-Account-Id")
             }
+        } else if forceCodexClientFingerprint {
+            // Non-OAuth Responses request dressed as the official client — see
+            // `forceCodexClientFingerprint`. `prompt_cache_key` is not in the
+            // body yet at this point, so the cache headers are applied again
+            // after serialisation below.
+            applyCodexClientFingerprintHeaders(to: &request, body: nil)
         }
 
         for (key, value) in extraHeaders {
@@ -1616,6 +1720,13 @@ final class OpenAIProvider: LLMProvider {
 
         if isCodexOAuth { Self.applyCodexRoutingHint(to: &request, body: body) }
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+
+        // [T-codex-fingerprint-cache-headers] With the body built, mirror
+        // `prompt_cache_key` into `Session_id` / `Conversation_id` — the same
+        // conversation-stable id the Codex OAuth path sends.
+        if forceCodexClientFingerprint && !isCodexOAuth {
+            applyCodexClientFingerprintHeaders(to: &request, body: body)
+        }
 
         #if DEBUG
         logOutgoingRequest(url: url, headers: request.allHTTPHeaderFields, body: body)

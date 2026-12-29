@@ -43,6 +43,12 @@ struct ProviderInstance: Identifiable, Codable, Hashable {
     /// choice — both work under Azure. Defaults to false so existing OpenAI /
     /// Responses instances are completely unaffected.
     var azureMode: Bool
+    /// [T-codex-client-fingerprint] Responses instances only. When true, every
+    /// request to the configured base presents the official Codex coding
+    /// client's fingerprint headers (`Version`, `User-Agent`, `Originator`,
+    /// `Openai-Beta`) in addition to `Authorization`. For relays whose
+    /// `/v1/responses` answers 403 `client_not_allowed` to a bare bearer token.
+    var codexClientFingerprint: Bool
     /// When `providerType == .unsupported`, the ORIGINAL raw type string from a
     /// newer build, kept so we re-serialize it faithfully (no data loss / no
     /// rewrite to a wrong type). nil for normal instances.
@@ -61,6 +67,7 @@ struct ProviderInstance: Identifiable, Codable, Hashable {
         imageEndpointResolved: ImageEndpointMode? = nil,
         customUserAgent: String? = nil,
         azureMode: Bool = false,
+        codexClientFingerprint: Bool = false,
         unknownProviderTypeRaw: String? = nil
     ) {
         self.id = id
@@ -75,6 +82,7 @@ struct ProviderInstance: Identifiable, Codable, Hashable {
         self.imageEndpointResolved = imageEndpointResolved
         self.customUserAgent = customUserAgent
         self.azureMode = azureMode
+        self.codexClientFingerprint = codexClientFingerprint
         self.unknownProviderTypeRaw = unknownProviderTypeRaw
     }
 
@@ -83,6 +91,7 @@ struct ProviderInstance: Identifiable, Codable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, label, providerType, credentialType, isEnabled, createdAt, customBaseURL, appendV1Suffix
         case imageEndpointMode, imageEndpointResolved, customUserAgent, azureMode
+        case codexClientFingerprint
     }
 
     init(from decoder: Decoder) throws {
@@ -112,6 +121,7 @@ struct ProviderInstance: Identifiable, Codable, Hashable {
         // [T-ios-azure-openai] Additive + optional: old data → false (off), so
         // existing OpenAI/Responses instances keep their exact prior behavior.
         azureMode = (try? c.decodeIfPresent(Bool.self, forKey: .azureMode)) ?? false
+        codexClientFingerprint = (try? c.decodeIfPresent(Bool.self, forKey: .codexClientFingerprint)) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -132,6 +142,7 @@ struct ProviderInstance: Identifiable, Codable, Hashable {
         // [T-ios-azure-openai] Only encode when on, so off-instances serialize
         // byte-identically to before this field existed (no diff/churn, no LWW noise).
         if azureMode { try c.encode(azureMode, forKey: .azureMode) }
+        if codexClientFingerprint { try c.encode(codexClientFingerprint, forKey: .codexClientFingerprint) }
     }
 
     /// Returns customUserAgent if non-nil and non-empty (trimmed), otherwise nil.

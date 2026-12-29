@@ -348,6 +348,15 @@ enum LLMProviderFactory {
             let key = ProviderKeychainHelper.loadAPIKey(instanceId: instance.id) ?? ""
             let provider = OpenAIProvider(apiKey: key, model: model, customBaseURL: customBase, appendV1Suffix: appendV1)
             provider.forceResponsesAPI = true
+            // [T-codex-client-fingerprint] A Responses instance pointed at a
+            // relay that only accepts the official interactive coding client
+            // (`client_not_allowed` otherwise) presents that client's headers.
+            // Gated on the per-instance opt-in so ordinary third-party
+            // Responses endpoints keep their plain `Authorization` shape.
+            provider.forceCodexClientFingerprint = instance.codexClientFingerprint
+            if provider.forceCodexClientFingerprint {
+                provider.extraHeaders["User-Agent"] = "codex_cli_rs/\(OpenAIProvider.codexClientVersion) (iOS; arm64)"
+            }
             return applyAzure(applyCustomUserAgent(provider, instance: instance), instance: instance)
         case .oauth:
             if let manualToken = ProviderKeychainHelper.loadOAuthString(instanceId: instance.id, account: "manual-oauth-token") {
