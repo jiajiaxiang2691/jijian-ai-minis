@@ -40,6 +40,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -79,6 +80,11 @@ fun EnvironmentVariablesScreen(
 ) {
     val entries by envVarRepository.entries.collectAsState()
     var showAddSheet by remember { mutableStateOf(false) }
+    var searchText by remember { mutableStateOf("") }
+    val filteredEntries = entries.filter {
+        val q = searchText.trim()
+        q.isEmpty() || it.key.contains(q, ignoreCase = true)
+    }
     var editEntryId by remember { mutableStateOf<String?>(null) }
     var deleteEntryId by remember { mutableStateOf<String?>(null) }
     // iOS parity (AIChatView.swift L1410-1411): when a deep link arrives
@@ -199,6 +205,15 @@ fun EnvironmentVariablesScreen(
             header = stringResource(R.string.env_var_section_header),
             footer = stringResource(R.string.env_var_section_footer),
         ) {
+            if (entries.isNotEmpty()) {
+                OutlinedTextField(
+                    value = searchText,
+                    onValueChange = { searchText = it },
+                    placeholder = { Text("Filter by name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
             if (entries.isEmpty()) {
                 // Centred empty-state message inside the same card so the
                 // section visually owns it (instead of an empty card +
@@ -222,7 +237,7 @@ fun EnvironmentVariablesScreen(
                     )
                 }
             } else {
-                entries.forEachIndexed { index, entry ->
+                filteredEntries.forEachIndexed { index, entry ->
                     val isVisible = entry.key in visibleKeys.value
                     val displayValue = if (isVisible) {
                         envVarRepository.getValue(entry.key) ?: ""
@@ -247,7 +262,7 @@ fun EnvironmentVariablesScreen(
                         titleColor = if (entry.enabled) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
                         showChevron = false,
-                        showDivider = index < entries.size - 1,
+                        showDivider = index < filteredEntries.size - 1,
                         onClick = { editEntryId = entry.id },
                         trailing = {
                             EnvVarRowActions(
