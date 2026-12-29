@@ -73,6 +73,10 @@ struct MicButton: View {
                     }
             )
             .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                inputFocused = false
+                onTap()
+            }
             .accessibilityLabel(isVoiceActive
                 ? Text("Switch to text input", comment: "Mic button exits voice mode")
                 : Text("Voice input", comment: "Mic button opens voice panel"))
