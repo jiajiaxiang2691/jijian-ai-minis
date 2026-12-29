@@ -32,10 +32,11 @@ struct EnvironmentVariablesView: View {
     @State private var showingExport = false
 
     private var filteredEntries: [EnvVarEntry] {
-        if searchText.isEmpty {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if query.isEmpty {
             return store.entries
         }
-        return store.entries.filter { $0.key.localizedCaseInsensitiveContains(searchText) }
+        return store.entries.filter { $0.key.localizedCaseInsensitiveContains(query) }
     }
 
     var body: some View {
