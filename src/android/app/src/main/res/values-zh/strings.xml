@@ -749,6 +749,10 @@
     <string name="appearance_title">外观</string>
     <string name="appearance_section_theme">主题</string>
     <string name="appearance_theme_footer">覆盖此应用的系统外观设置。</string>
+    <!-- [SKIN-261230] 配色皮肤选择器。深浅色仍由上面的「主题」决定；皮肤只改色相与圆角，
+         且每套皮肤都自带浅色与深色两版。 -->
+    <string name="appearance_section_skin">配色皮肤</string>
+    <string name="appearance_skin_footer">先在这里选配色皮肤，再用上面的「主题」决定浅色或深色。每套皮肤都自带深浅两版，消息气泡、工具调用、代码块与弹窗会一起跟着变。</string>
     <string name="appearance_theme_system">跟随系统</string>
     <string name="appearance_theme_light">浅色</string>
     <string name="appearance_theme_dark">深色</string>
