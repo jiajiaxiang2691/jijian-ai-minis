@@ -197,6 +197,9 @@ private struct SteppedSlider: View {
 
 struct AppearanceSettingsView: View {
     @AppStorage("appearanceMode") private var appearanceMode: Int = 0
+    /// [SKIN-261230] Skin preset id, mirrors Android themePreset pref.
+    @AppStorage(SkinPreset.storageKey) private var skinPreset: String = SkinPreset.classic.rawValue
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("appIconMode") private var appIconMode: Int = 0
     @AppStorage("appLanguage") private var appLanguage: String = ""
     @AppStorage("launchScreen") private var launchScreen: Int = 0  // 0=Auto, 1=Last Session, 2=New Chat, 3=Home
@@ -307,6 +310,46 @@ struct AppearanceSettingsView: View {
                     window.overrideUserInterfaceStyle = appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : .unspecified
                 }
                 #endif
+            }
+
+            // [SKIN-261230] Six skins, same set/colours as Android;
+            // classic is the unchanged default.
+            Section {
+                ForEach(SkinPreset.allCases) { preset in
+                    Button {
+                        skinPreset = preset.rawValue
+                    } label: {
+                        HStack(spacing: 12) {
+                            HStack(spacing: -6) {
+                                ForEach(Array(preset.swatches(dark: colorScheme == .dark).enumerated()), id: \.offset) { _, swatch in
+                                    Circle()
+                                        .fill(swatch)
+                                        .frame(width: 22, height: 22)
+                                        .overlay(Circle().stroke(Color.primary.opacity(0.15), lineWidth: 0.5))
+                                }
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: preset.name)
+                                    .foregroundStyle(.primary)
+                                Text(verbatim: preset.tagline)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if skinPreset == preset.rawValue {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(preset.accent)
+                                    .font(.title3)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .tint(.primary)
+                }
+            } header: {
+                Text(verbatim: "配色皮肤")
+            } footer: {
+                Text(verbatim: "默认经典为原版配色。切换后聊天界面与强调色随皮肤变化，深浅模式各有一版。")
             }
 
             Section {
