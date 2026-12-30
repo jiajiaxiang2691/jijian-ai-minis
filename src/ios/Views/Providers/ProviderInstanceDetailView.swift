@@ -297,8 +297,7 @@ struct ProviderInstanceDetailView: View {
                                 imageEndpointMode: instance.imageEndpointMode,
                                 imageEndpointResolved: instance.imageEndpointResolved,
                                 customUserAgent: instance.customUserAgent,
-                                azureMode: instance.azureMode,
-                                codexClientFingerprint: instance.codexClientFingerprint
+                                azureMode: instance.azureMode
                             )
                             store.updateInstance(newInstance)
                         }
@@ -311,13 +310,6 @@ struct ProviderInstanceDetailView: View {
                         ? "Uses /v1/responses endpoint format."
                         : "Standard /v1/chat/completions format.")
                 }
-            }
-
-            // MARK: Codex client fingerprint [T-codex-client-fingerprint]
-            // Only meaningful for the Responses API shape: it decides the
-            // headers a `/v1/responses` request carries.
-            if instance.providerType == .openAIResponses, !instance.isOAuth {
-                codexFingerprintSection(instance)
             }
 
             // MARK: Azure OpenAI [T-ios-azure-openai]
@@ -697,31 +689,6 @@ struct ProviderInstanceDetailView: View {
     // MARK: - Custom User-Agent
 
     @ViewBuilder
-    /// [T-codex-client-fingerprint] Present the official Codex coding client's
-    /// fingerprint headers on every request to this Responses instance.
-    ///
-    /// Why a toggle rather than automatic: some relays answer 403
-    /// `client_not_allowed` to `/v1/responses` unless the request looks like the
-    /// official interactive client (`codex_cli_rs/…` user agent, `Version`,
-    /// `Originator`, `Openai-Beta: responses=experimental`). An ordinary
-    /// third-party Responses endpoint is fine with a bare bearer token, so this
-    /// stays opt-in per instance. Off by default.
-    @ViewBuilder
-    private func codexFingerprintSection(_ instance: ProviderInstance) -> some View {
-        Section {
-            Toggle(AppLocalized("Codex 客户端指纹"), isOn: Binding(
-                get: { instance.codexClientFingerprint },
-                set: { on in
-                    var updated = instance
-                    updated.codexClientFingerprint = on
-                    store.updateInstance(updated)
-                }
-            ))
-        } footer: {
-            Text(AppLocalized("以官方 Codex 编程客户端的指纹发送请求（Version / User-Agent / Originator / Openai-Beta）。仅用于只接受官方客户端的 Responses 中转站（否则返回 client_not_allowed）。"))
-        }
-    }
-
     // [T-ios-azure-openai] Azure OpenAI toggle. Orthogonal to the API Format
     // (Chat / Responses) picker above — Azure changes only the auth header
     // (api-key:) and URL style (the user pastes the full Azure endpoint, incl.
