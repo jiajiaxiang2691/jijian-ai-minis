@@ -25,6 +25,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.app.ActivityCompat
@@ -529,7 +530,7 @@ class MainActivity : ComponentActivity() {
             // [SKIN-261230] The skin is a separate axis from light/dark: any skin
             // ships both members, so `theme_mode` keeps working exactly as before.
             var themePreset by remember {
-                mutableStateOf(ThemePreset.fromKey(prefs.getString(KEY_THEME_PRESET, null)))
+                mutableStateOf<ThemePreset>(ThemePreset.fromKey(prefs.getString(KEY_THEME_PRESET, null)))
             }
 
             DisposableEffect(prefs) {
