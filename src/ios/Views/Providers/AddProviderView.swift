@@ -399,9 +399,19 @@ struct AddProviderView: View {
             }
             .macSheetFrame(minHeight: 420, idealHeight: 520)
         }
-        .fileImporter(isPresented: $showImportFile, allowedContentTypes: [.json]) { result in
+        #if os(iOS)
+        .sheet(isPresented: $showImportFile) {
+            ProviderImportDocumentPicker(
+                onPick: { url in handleImport(.success(url)) },
+                onError: { error in handleImport(.failure(error)) }
+            )
+            .ignoresSafeArea()
+        }
+        #else
+        .fileImporter(isPresented: $showImportFile, allowedContentTypes: [.json, .plainText, .data]) { result in
             handleImport(result)
         }
+        #endif
         .alert(AppLocalized("Import"), isPresented: $showImportResult) {
             Button("OK") {
                 if importSucceeded { dismiss() }
@@ -420,12 +430,10 @@ struct AddProviderView: View {
         importSucceeded = false
         switch result {
         case .success(let url):
-            guard url.startAccessingSecurityScopedResource() else {
-                importMessage = AppLocalized("Cannot access the selected file.")
-                showImportResult = true
-                return
-            }
-            defer { url.stopAccessingSecurityScopedResource() }
+            // asCopy picker URLs are plain files (no security scope);
+            // fileImporter URLs are scoped. Only stop what we started.
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
             guard let data = try? Data(contentsOf: url),
                   let json = String(data: data, encoding: .utf8) else {
                 importMessage = AppLocalized("Failed to read file.")
@@ -440,7 +448,8 @@ struct AddProviderView: View {
             }
             showImportResult = true
         case .failure:
-            break
+            importMessage = AppLocalized("Failed to read file.")
+            showImportResult = true
         }
     }
 

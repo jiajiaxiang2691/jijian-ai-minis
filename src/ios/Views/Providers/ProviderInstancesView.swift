@@ -162,7 +162,32 @@ struct ProviderInstancesView: View {
             }
             .macSheetFrame()
         }
-        .fileImporter(isPresented: $showImportFile, allowedContentTypes: [.json]) { result in
+        #if os(iOS)
+        .sheet(isPresented: $showImportFile) {
+            ProviderImportDocumentPicker(
+                onPick: { url in
+                    guard let data = try? Data(contentsOf: url),
+                          let json = String(data: data, encoding: .utf8) else {
+                        importMessage = AppLocalized("Failed to read file.")
+                        showImportResult = true
+                        return
+                    }
+                    if let label = store.importInstanceJSON(json) {
+                        importMessage = AppLocalized("Imported provider \"\(label)\" successfully.")
+                    } else {
+                        importMessage = AppLocalized("Invalid provider configuration file.")
+                    }
+                    showImportResult = true
+                },
+                onError: { error in
+                    importMessage = AppLocalized("Failed to read file.")
+                    showImportResult = true
+                }
+            )
+            .ignoresSafeArea()
+        }
+        #else
+        .fileImporter(isPresented: $showImportFile, allowedContentTypes: [.json, .plainText, .data]) { result in
             switch result {
             case .success(let url):
                 guard url.startAccessingSecurityScopedResource() else {
@@ -184,9 +209,11 @@ struct ProviderInstancesView: View {
                 }
                 showImportResult = true
             case .failure:
-                break
+                importMessage = AppLocalized("Failed to read file.")
+                showImportResult = true
             }
         }
+        #endif
         // [T-provider-group-swipe-actions] Swipe-Edit lands on the very screen
         // the row taps into, so there is one provider editor, not two.
         //
@@ -451,3 +478,54 @@ private extension ProviderConfigStore.ShadowVoiceProvider {
     /// the instance row's (`instanceId`) in the provider-type section.
     var voiceRowID: String { "voice:" + instanceId }
 }
+
+// MARK: - Provider import document picker (iOS)
+
+#if os(iOS)
+import UIKit
+
+/// UIKit picker for provider import. SwiftUI's fileImporter only recognises
+/// files the system registered as public.json; a .json produced inside the
+/// app and exported to Files is often registered as public.text/public.data,
+/// so tapping it silently did nothing. UIDocumentPickerViewController with
+/// asCopy always calls back and hands over a readable copy, no security
+/// scope needed. Same approach as ChatDocumentPicker.
+struct ProviderImportDocumentPicker: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
+    var onError: (Error) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onError: onError)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        var onPick: (URL) -> Void
+        var onError: (Error) -> Void
+
+        init(onPick: @escaping (URL) -> Void, onError: @escaping (Error) -> Void) {
+            self.onPick = onPick
+            self.onError = onError
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else {
+                onError(NSError(domain: "ProviderImportDocumentPicker", code: 1,
+                                userInfo: [NSLocalizedDescriptionKey: "No file was returned by the picker."]))
+                return
+            }
+            onPick(url)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {}
+    }
+}
+#endif
