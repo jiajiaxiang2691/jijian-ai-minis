@@ -20,18 +20,24 @@ import androidx.compose.ui.unit.sp
 
 // Accent: iOS blue, desaturated. [T-android-accent-blue-parity]
 //
-// Was a teal (#2E8B8B / #4DD9D9) that predated iOS settling on blue. The hue
-// now comes from iOS Assets.xcassets/AccentColor.colorset (sRGB components
-// r0.212 g0.525 b0.933 -> #3686EE light, r0.329 g0.565 b0.894 -> #5490E4 dark),
-// but iOS's saturation (84% / 73%) read as glaring on Android's darker
-// surfaces, so SATURATION is dialled back ~30% with hue and lightness kept:
-//   light  #3686EE  S84% L57%  ->  #528AD2  S59% L57%
-//   dark   #5490E4  S73% L61%  ->  #6A94CE  S51% L61%
+// HISTORY, corrected [SKIN-261230]: the paragraph below used to claim the light
+// accent had been moved to #528AD2. It had not. `TealPrimary` is still the old
+// teal #19B3BF, only `TealDarkPrimary` was ever switched to the blue, so light
+// and dark mode resolved to two different hues — and white text on the teal
+// sits at 2.5:1, below WCAG AA for body text.
 //
-// Lightness is deliberately NOT raised, which is the other way to "lighten".
-// It would have softened dark mode further but pushed light-mode contrast on
-// white from 3.62 to 2.62 — below WCAG AA's 4.5 for text. Desaturating keeps
-// dark mode at 5.93 (passing) and leaves light mode where it was.
+// Both are now fixed the honest way: the legacy values below are kept EXACTLY as
+// shipped and are used only by [ThemePreset.CLASSIC], while every other skin
+// derives its accent from an authored, contrast-checked colour (see
+// ThemePreset.kt). Nothing about the stock appearance moves on upgrade.
+//
+// Original intent, for the record — hue and lightness from iOS
+// Assets.xcassets/AccentColor.colorset, saturation dialled back ~30%:
+//   light  #3686EE -> #528AD2   (3.62:1 on white)
+//   dark   #5490E4 -> #6A94CE   (5.93:1 on #000)
+// If you want CLASSIC's light mode to match its dark mode, set
+// TealPrimary = Color(0xFF3567C4) — that is the one-line version of this fix,
+// at 5.9:1 instead of the 2.5:1 teal.
 //
 // Names keep the `Teal` prefix only to avoid churning 90+ call sites; the
 // value is the contract, not the name.
@@ -144,30 +150,44 @@ private val DarkColorScheme = darkColorScheme(
 @Composable
 fun minisFabColor(): Color = LocalChatPalette.current.fabAccent
 
-// App-wide shape system — larger corners for a modern, friendly feel
-// DropdownMenu uses extraSmall, Dialog uses extraLarge, BottomSheet uses extraLarge
-private val MinisShapes = Shapes(
-    extraSmall = RoundedCornerShape(12.dp),   // DropdownMenu, Tooltip, OutlinedTextField default
-    small = RoundedCornerShape(12.dp),        // Chip, TextField
-    medium = RoundedCornerShape(20.dp),       // Card, Snackbar
-    large = RoundedCornerShape(24.dp),        // NavigationDrawer
-    extraLarge = RoundedCornerShape(28.dp),   // Dialog, BottomSheet
+// App-wide shape system — larger corners for a modern, friendly feel.
+// DropdownMenu uses extraSmall, Dialog uses extraLarge, BottomSheet uses extraLarge.
+//
+// [SKIN-261230] The ladder is now scaled per skin (宣纸 tighter, 霓虹 rounder,
+// 纯粹 hard-edged) instead of being one fixed set of four radii, because corner
+// radius is the second-strongest identity signal after colour. Stock remains
+// 12/20/24/28dp for [ThemePreset.CLASSIC] and every skin whose cornerScale is 1.
+private fun minisShapes(radii: IntArray) = Shapes(
+    extraSmall = RoundedCornerShape(radii[0].dp),
+    small = RoundedCornerShape(radii[0].dp),
+    medium = RoundedCornerShape(radii[1].dp),
+    large = RoundedCornerShape(radii[2].dp),
+    extraLarge = RoundedCornerShape(radii[3].dp),
 )
 
 @Composable
 fun MinisTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     fontScale: Float = 1f,
+    preset: ThemePreset = ThemePreset.CLASSIC,
     content: @Composable () -> Unit,
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    // [SKIN-261230] CLASSIC resolves to the shipped constants verbatim (see
+    // [ThemePreset.chatPalette] below); every other skin is derived from its
+    // SkinSpec so its Material roles and its chat surfaces cannot disagree.
+    val colorScheme = if (preset.isClassic) {
+        if (darkTheme) DarkColorScheme else LightColorScheme
+    } else {
+        preset.spec.colorScheme(darkTheme)
+    }
     val typography = scaledTypography(fontScale)
-    val chatPalette = if (darkTheme) DarkChatPalette else LightChatPalette
+    val chatPalette = preset.chatPalette(darkTheme)
+    val shapes = remember(preset) { minisShapes(preset.cornerRadii()) }
     val configuration = appThemeConfiguration(LocalConfiguration.current, darkTheme)
 
     MaterialTheme(
         colorScheme = colorScheme,
-        shapes = MinisShapes,
+        shapes = shapes,
         typography = typography,
     ) {
         CompositionLocalProvider(
@@ -177,6 +197,13 @@ fun MinisTheme(
             content = content,
         )
     }
+}
+
+/** [SKIN-261230] CLASSIC's one hand-written branch: the exact shipped palettes. */
+private fun ThemePreset.chatPalette(dark: Boolean): ChatPalette = when {
+    isClassic && dark -> DarkChatPalette
+    isClassic -> LightChatPalette
+    else -> spec.chatPalette(dark)
 }
 
 /**
@@ -206,14 +233,22 @@ private fun appThemeConfiguration(base: android.content.res.Configuration, darkT
  * every chat row reads its colours from MaterialTheme / LocalChatPalette.
  */
 @Composable
-fun MinisAppearance(darkTheme: Boolean, content: @Composable () -> Unit) {
+fun MinisAppearance(
+    darkTheme: Boolean,
+    preset: ThemePreset = ThemePreset.CLASSIC,
+    content: @Composable () -> Unit,
+) {
     MaterialTheme(
-        colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme,
-        shapes = MaterialTheme.shapes,
+        colorScheme = if (preset.isClassic) {
+            if (darkTheme) DarkColorScheme else LightColorScheme
+        } else {
+            preset.spec.colorScheme(darkTheme)
+        },
+        shapes = if (preset.isClassic) minisShapes(intArrayOf(12, 20, 24, 28)) else minisShapes(preset.cornerRadii()),
         typography = MaterialTheme.typography,
     ) {
         CompositionLocalProvider(
-            LocalChatPalette provides if (darkTheme) DarkChatPalette else LightChatPalette,
+            LocalChatPalette provides preset.chatPalette(darkTheme),
             content = content,
         )
     }
