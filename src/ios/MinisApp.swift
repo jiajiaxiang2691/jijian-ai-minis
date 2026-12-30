@@ -38,6 +38,8 @@ struct MinisApp: App {
     // SwiftUI's pure App lifecycle has no equivalent surface.
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @AppStorage("appearanceMode") private var appearanceMode: Int = 0
+    /// [SKIN-261230] Observed so a skin change re-renders the root tint.
+    @AppStorage(SkinPreset.storageKey) private var skinPreset: String = SkinPreset.classic.rawValue
     @AppStorage("appLanguage") private var appLanguage: String = ""
     @StateObject private var shareCoordinator = ShareCoordinator.shared
     @ObservedObject private var fontSettings = FontSettings.shared
@@ -316,6 +318,11 @@ struct MinisApp: App {
                 .preferredColorScheme(
                     appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil
                 )
+                // [SKIN-261230] Classic keeps the stock accent; other skins
+                // tint controls with their accent colour.
+                .tint((SkinPreset(rawValue: skinPreset) ?? .classic) == .classic
+                    ? Color.accentColor
+                    : (SkinPreset(rawValue: skinPreset) ?? .classic).accent)
                 .environment(\.locale, appLanguage.isEmpty ? .current : Locale(identifier: appLanguage))
                 // [T-fa-locale] Text only, no mirroring - see forcesLeftToRightLayout.
                 .transformEnvironment(\.layoutDirection) { dir in
