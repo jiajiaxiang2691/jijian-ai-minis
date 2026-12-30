@@ -363,6 +363,12 @@ fun ProviderListScreen(
                                     "application/json",
                                     "application/zip",
                                     "application/x-zip-compressed",
+                                    // .json files produced by other apps are
+                                    // often registered as text/plain or
+                                    // octet-stream; without these they are
+                                    // greyed out and cannot be selected.
+                                    "text/plain",
+                                    "application/octet-stream",
                                 ),
                                 context,
                                 "ProviderList",
