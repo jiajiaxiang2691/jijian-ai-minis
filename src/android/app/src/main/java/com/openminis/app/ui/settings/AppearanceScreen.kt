@@ -4,6 +4,8 @@ import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import com.openminis.app.R
 import com.openminis.app.data.repository.AppIconRepository
 import com.openminis.app.ui.components.MinisTextButton
+import com.openminis.app.ui.theme.ChatColors
+import com.openminis.app.ui.theme.ThemePreset
 
 import android.content.Context
 import android.content.SharedPreferences
@@ -85,6 +87,10 @@ import kotlin.math.roundToInt
 // -- Preference Keys --
 const val PREF_APPEARANCE = "appearance_prefs"
 const val KEY_THEME_MODE = "theme_mode"            // 0=System, 1=Light, 2=Dark
+// [SKIN-261230] Which skin (ThemePreset.spec.id). Stored as the stable string id,
+// not an ordinal, so inserting a skin in the middle of the enum cannot silently
+// restyle everyone's app. Absent / unknown -> Classic, i.e. the shipped palette.
+const val KEY_THEME_PRESET = "appearance.theme_preset"
 // [UI-261102-08] off / subtle / standard / strong (GlassLevel). Unset is Standard.
 const val KEY_GLASS_STYLE = "appearance.glass_style"
 const val KEY_LAUNCH_SESSION = "launch_session"    // 0=Auto, 1=LastSession, 2=NewChat, 3=Home
@@ -325,6 +331,11 @@ fun AppearanceScreen(
     val prefs = remember { getAppearancePrefs(context) }
 
     var themeMode by remember { mutableIntStateOf(prefs.getInt(KEY_THEME_MODE, 0)) }
+    // [SKIN-261230] Local state mirrors the pref so the checkmark moves on tap;
+    // MainActivity's own pref listener repaints the rest of the app.
+    var selectedSkin by remember {
+        mutableStateOf(ThemePreset.fromKey(prefs.getString(KEY_THEME_PRESET, null)))
+    }
     var launchSession by remember { mutableIntStateOf(prefs.getInt(KEY_LAUNCH_SESSION, 0)) }
     var returnKeyBehavior by remember { mutableIntStateOf(prefs.getInt(KEY_RETURN_KEY_BEHAVIOR, 0)) }
     var keepScreenAwake by remember { mutableStateOf(prefs.getBoolean(KEY_KEEP_SCREEN_AWAKE, false)) }
@@ -391,6 +402,32 @@ fun AppearanceScreen(
                         )
                     },
                     showDivider = idx < themeRows.size - 1,
+                )
+            }
+        }
+
+        // -- Skin (SKIN-261230) --
+        // Colour identity, independent of light/dark. Rows carry a live swatch
+        // drawn in the skin's own colours for the CURRENT lightness, so the
+        // preview is what you will actually get — not a fixed light-mode image.
+        SettingsSection(
+            header = stringResource(R.string.appearance_section_skin),
+            footer = stringResource(R.string.appearance_skin_footer),
+        ) {
+            val skins = ThemePreset.values()
+            skins.forEachIndexed { idx, skin ->
+                SettingsChoiceRow(
+                    title = skin.spec.name,
+                    subtitle = "${skin.spec.alias} · ${skin.spec.tagline}",
+                    selected = selectedSkin == skin,
+                    onSelect = {
+                        selectedSkin = skin
+                        prefs.edit().putString(KEY_THEME_PRESET, skin.spec.id).apply()
+                        // Theme mode is untouched; the skin carries both members.
+                        onThemeChanged(themeMode)
+                    },
+                    leading = { SkinSwatch(skin) },
+                    showDivider = idx < skins.lastIndex,
                 )
             }
         }
@@ -986,6 +1023,43 @@ fun AppearanceScreen(
         }
 
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+/**
+ * [SKIN-261230] A 36dp stack — page colour, card colour, accent dot — rendered in
+ * the skin's own resolution for the theme currently in use ([ChatColors.isDark]).
+ * Three discs read as "this is a layered surface" at row size, which a flat
+ * colour chip cannot.
+ */
+@Composable
+private fun SkinSwatch(skin: ThemePreset) {
+    val dark = ChatColors.isDark
+    val bg = skin.background(dark)
+    val card = skin.card(dark)
+    val accent = skin.accent(dark)
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, ChatColors.separator.copy(alpha = 0.4f), shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(19.dp)
+                .clip(CircleShape)
+                .background(card)
+                .border(1.dp, ChatColors.separator.copy(alpha = 0.3f), CircleShape),
+        )
+        Box(
+            modifier = Modifier
+                .size(9.dp)
+                .clip(CircleShape)
+                .background(accent),
+        )
     }
 }
 
