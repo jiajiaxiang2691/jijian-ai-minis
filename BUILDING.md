@@ -18,8 +18,8 @@ Clone with submodules — the iSH and PRoot forks are submodules, and a clone
 without them will fail at the native build step:
 
 ```sh
-git clone --recurse-submodules https://github.com/OpenMinis/OpenMinis.git
-cd OpenMinis
+git clone --recurse-submodules https://github.com/jiajiaxiang2691/jijian-ai-minis.git
+cd jijian-ai-minis
 
 # Already cloned without --recurse-submodules?
 git submodule update --init --recursive
