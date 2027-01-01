@@ -224,12 +224,25 @@ internal fun ThemePreset.cornerRadii(): IntArray {
 }
 
 /**
- * Picks black or white for content sitting ON [background], from that colour's own
- * relative luminance. Hardcoding `onPrimary = White` is how light accents end up
- * with unreadable white labels; this cannot.
+ * Picks the higher-contrast of near-black and white for content sitting ON
+ * [background]. A fixed luminance cutoff is easy to get wrong (the old 0.45
+ * cutoff selected white text over several dark-mode accents), so compare the
+ * actual WCAG contrast ratios instead. This also stays correct if a skin colour
+ * changes later.
  */
-internal fun contentOn(background: Color): Color =
-    if (background.luminance() > 0.45f) Color(0xFF101014) else Color(0xFFFFFFFF)
+internal fun contentOn(background: Color): Color {
+    val darkContent = Color.Black
+    val lightContent = Color(0xFFFFFFFF)
+    val backgroundLuminance = background.luminance()
+
+    fun contrast(content: Color): Float {
+        val contentLuminance = content.luminance()
+        return (maxOf(backgroundLuminance, contentLuminance) + 0.05f) /
+            (minOf(backgroundLuminance, contentLuminance) + 0.05f)
+    }
+
+    return if (contrast(darkContent) >= contrast(lightContent)) darkContent else lightContent
+}
 
 private val WarnAmber = Color(0xFFFF9500)
 private val ErrorRedLight = Color(0xFFD32F2F)
