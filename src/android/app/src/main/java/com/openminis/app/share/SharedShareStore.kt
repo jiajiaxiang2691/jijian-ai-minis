@@ -32,7 +32,7 @@ object SharedShareStore {
      * limit and dump all of it into the composer at once. Keep the NEWEST
      * items on overflow: the most recent share is what the user is acting on.
      */
-    private const val MERGE_MAX_ITEMS = 50
+    internal const val MERGE_MAX_ITEMS = 50
 
     fun sharedFileDirectory(context: Context): File =
         File(context.filesDir, SHARE_DIR).apply { mkdirs() }

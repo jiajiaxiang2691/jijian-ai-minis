@@ -81,6 +81,10 @@ object ShareCoordinator {
         // exact "shared two screenshots, only the second arrived" report.
         val now = System.currentTimeMillis()
         val existing = buffer
+        val existingAttachmentNames = existing?.share?.items
+            ?.filter { it.kind == PendingShare.Item.Kind.ATTACHMENT }
+            ?.map { it.value }
+            ?: emptyList()
         val mergedShare = if (existing != null && now - existing.bufferedAtMs <= BUFFER_TTL_MS) {
             val seen = LinkedHashMap<Pair<PendingShare.Item.Kind, String>, PendingShare.Item>()
             for (item in existing.share.items + pending.items) {
@@ -91,7 +95,22 @@ object ShareCoordinator {
                 "[Share] processPendingShare: merging ${existing.share.items.size} + " +
                     "${pending.items.size} -> ${seen.size} item(s)",
             )
-            PendingShare(seen.values.toList(), pending.timestampMs)
+            val allItems = seen.values.toList()
+            val capped = if (allItems.size > SharedShareStore.MERGE_MAX_ITEMS) {
+                allItems.takeLast(SharedShareStore.MERGE_MAX_ITEMS)
+            } else {
+                allItems
+            }
+            // Clean up staged files for attachment items that were dropped due to the cap.
+            if (capped.size < allItems.size) {
+                // Keep files still referenced by the new buffer or the live buffer.
+                val keepFiles = existingAttachmentNames.toMutableSet()
+                capped.filter { it.kind == PendingShare.Item.Kind.ATTACHMENT }
+                    .map { it.value }
+                    .forEach { keepFiles.add(it) }
+                SharedShareStore.cleanSharedFiles(context, keepFiles)
+            }
+            PendingShare(capped, pending.timestampMs)
         } else {
             AppLogger.info(TAG, "[Share] processPendingShare: buffering ${pending.items.size} item(s)")
             pending
@@ -103,14 +122,8 @@ object ShareCoordinator {
         // is now looking at something else.
         buffer = Buffered(mergedShare, now)
         _bufferVersion.value = _bufferVersion.value + 1
-        // [XSessionDiag] Hypothesis 2: this buffer is process-global, is NOT
-        // addressed to any session, and MERGES rather than replaces — dedup is by
-        // exact (kind, value), so near-duplicate fragments of the same text all
-        // survive and concatenate. That is the shape of the reported corrupted
-        // input (same sentence restarted, interleaved with its own translation).
-        // Log every item's digest so a later report can be matched character-for-
-        // character against what the model received. Fires once per share, not in
-        // a loop over anything hot.
+        // Log only item kind and length. Raw shared content can include private
+        // messages or credentials, and must not be copied into persistent logs.
         logBufferState("buffered", mergedShare, now, bufferedAtMs = now)
     }
 
@@ -125,19 +138,19 @@ object ShareCoordinator {
         val now = System.currentTimeMillis()
         val added = attachmentNames.map { PendingShare.Item(PendingShare.Item.Kind.ATTACHMENT, it) }
         val existing = buffer?.takeIf { now - it.bufferedAtMs <= BUFFER_TTL_MS }?.share?.items.orEmpty()
-        val share = PendingShare(existing + added, now)
+        // Same newest-items cap as the persisted/in-memory share merge.
+        val share = PendingShare((existing + added).takeLast(SharedShareStore.MERGE_MAX_ITEMS), now)
         buffer = Buffered(share, now, targetSessionId = sessionId)
         _bufferVersion.value = _bufferVersion.value + 1
         logBufferState("dropped", share, now, bufferedAtMs = now)
     }
 
     /**
-     * [XSessionDiag] Dump the buffer's contents with per-item digests.
+     * [XSessionDiag] Log buffer metadata without logging user content.
      *
-     * Truncates each value to [DIAG_VALUE_PREVIEW] chars: a share can carry a
-     * whole article, and the diagnostic question is "which fragments merged
-     * together", which the head of each item answers. Length is logged in full so
-     * truncation never hides the real size.
+     * Item order, type, and length are enough to diagnose merge and routing
+     * errors. Inline shares may contain private text, URLs, or credentials, so
+     * their raw values must never be copied into persistent app logs.
      */
     private fun logBufferState(
         phase: String,
@@ -146,10 +159,7 @@ object ShareCoordinator {
         bufferedAtMs: Long,
     ) {
         val items = share.items.mapIndexed { i, item ->
-            val v = item.value
-            val preview = v.take(DIAG_VALUE_PREVIEW).replace("\n", "\\n")
-            "#$i(${item.kind.name} len=${v.length} \"$preview\"" +
-                if (v.length > DIAG_VALUE_PREVIEW) "…\")" else "\")"
+            "#$i(${item.kind.name} len=${item.value.length})"
         }
         // ttlRemaining is measured from bufferedAtMs, matching consumeBuffer's own
         // expiry test — using share.timestampMs here would report a different
@@ -162,9 +172,6 @@ object ShareCoordinator {
                 "-> ${items.joinToString(" | ")}",
         )
     }
-
-    /** Head-of-value length used by [logBufferState]; diagnostic only. */
-    private const val DIAG_VALUE_PREVIEW = 100
 
     /**
      * Attachment file names referenced by the live in-memory buffer, if any.

@@ -4,11 +4,16 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.ui.chat.AttachmentLimits
 import com.openminis.app.ui.chat.AttachmentSize
 import com.openminis.app.ui.chat.AttachmentTooLargeException
 import com.openminis.app.ui.chat.GuardedInputStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -48,55 +53,58 @@ class ShareReceiverActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val items = mutableListOf<PendingShare.Item>()
-        try {
-            when (intent?.action) {
-                Intent.ACTION_SEND -> handleSingleSend(intent, items)
-                Intent.ACTION_SEND_MULTIPLE -> handleMultipleSend(intent, items)
-                Intent.ACTION_VIEW -> handleView(intent, items)
-                else -> AppLogger.warning(TAG, "unhandled action: ${intent?.action}")
+        val incomingIntent = intent
+        lifecycleScope.launch {
+            // ContentProvider metadata/streams and staging writes can block for
+            // seconds (or minutes for large files). Keep all of that off the
+            // main thread; dialogs, Toasts and the final Activity hand-off stay
+            // on the main dispatcher after withContext returns.
+            val items = withContext(Dispatchers.IO) {
+                val extracted = mutableListOf<PendingShare.Item>()
+                try {
+                    when (incomingIntent?.action) {
+                        Intent.ACTION_SEND -> handleSingleSend(incomingIntent, extracted)
+                        Intent.ACTION_SEND_MULTIPLE -> handleMultipleSend(incomingIntent, extracted)
+                        Intent.ACTION_VIEW -> handleView(incomingIntent, extracted)
+                        else -> AppLogger.warning(TAG, "unhandled action: ${incomingIntent?.action}")
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    AppLogger.error(TAG, "extraction failed: ${e.message}")
+                }
+                extracted
             }
-        } catch (e: Throwable) {
-            AppLogger.error(TAG, "extraction failed: ${e.message}")
-        }
-        if (tooLargeCount > 0) {
-            runCatching {
-                toast(
-                    getString(
-                        com.openminis.app.R.string.attachment_too_large,
-                        tooLargeCount,
-                        (AttachmentLimits.MAX_IMAGE_BYTES / AttachmentLimits.MB).toInt(),
-                        (AttachmentLimits.MAX_DOCUMENT_BYTES / AttachmentLimits.MB).toInt(),
-                    ),
-                )
+            if (tooLargeCount > 0) {
+                runCatching {
+                    toast(
+                        getString(
+                            com.openminis.app.R.string.attachment_too_large,
+                            tooLargeCount,
+                            (AttachmentLimits.MAX_IMAGE_BYTES / AttachmentLimits.MB).toInt(),
+                            (AttachmentLimits.MAX_DOCUMENT_BYTES / AttachmentLimits.MB).toInt(),
+                        ),
+                    )
+                }
             }
-        }
 
-        // [T-android-json-open-provider-import-prompt] If exactly one item was
-        // staged and it parses as a Provider-export JSON, offer a two-way
-        // choice: import it as a provider, or fall through to the normal
-        // chat-attachment flow. Mirrors iOS #678. Only the single-item case is
-        // eligible — a multi-file share is unambiguously an attachment batch.
-        //
-        // [T-android-share-launch-crash] Guarded: anything thrown out of
-        // onCreate becomes "Unable to start activity …ShareReceiverActivity",
-        // i.e. a hard crash of the app the user was merely sharing into. The
-        // provider-JSON prompt is an optional nicety, so a failure here must
-        // degrade to the normal attachment flow rather than take the app down.
-        val providerJson = try {
-            items.singleOrNull()?.let { providerExportJsonOrNull(it) }
-        } catch (t: Throwable) {
-            AppLogger.warning(TAG, "provider-JSON detection failed: ${t.message}")
-            null
+            // [T-android-json-open-provider-import-prompt] If exactly one item
+            // was staged and it parses as a Provider-export JSON, offer import
+            // or normal attachment flow. File reads for this check also stay off
+            // the main thread; the dialog itself remains on the main thread.
+            val providerJson = withContext(Dispatchers.IO) {
+                try {
+                    items.singleOrNull()?.let { providerExportJsonOrNull(it) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    AppLogger.warning(TAG, "provider-JSON detection failed: ${e.message}")
+                    null
+                }
+            }
+            if (providerJson != null && promptProviderImportOrAttach(providerJson, items)) return@launch
+            finishWithAttachmentFlow(items)
         }
-        if (providerJson != null) {
-            // showDialog reports whether the dialog actually reached the
-            // screen; if the window manager refused it, fall through so the
-            // share is not silently dropped.
-            if (promptProviderImportOrAttach(providerJson, items)) return
-        }
-
-        finishWithAttachmentFlow(items)
     }
 
     /**
@@ -282,7 +290,7 @@ class ShareReceiverActivity : ComponentActivity() {
             return
         }
         val type = intent.type ?: contentResolver.getType(uri) ?: ""
-        AppLogger.info(TAG, "ACTION_VIEW uri=$uri type=$type")
+        AppLogger.info(TAG, "ACTION_VIEW type=$type")
         copyUriToStaging(uri, type)?.let {
             out += PendingShare.Item(PendingShare.Item.Kind.ATTACHMENT, it)
         }
@@ -313,19 +321,27 @@ class ShareReceiverActivity : ComponentActivity() {
             return null
         }
         return try {
-            contentResolver.openInputStream(uri)?.use { input ->
+            val input = contentResolver.openInputStream(uri)
+            if (input == null) {
+                AppLogger.warning(TAG, "openInputStream returned null, not staging shared file")
+                return null
+            }
+            input.use {
                 dest.outputStream().use { out ->
-                    GuardedInputStream(input, AttachmentLimits.limitFor(isImage)).copyTo(out, 64 * 1024)
+                    GuardedInputStream(it, AttachmentLimits.limitFor(isImage)).copyTo(out, 64 * 1024)
                 }
             }
             name
+        } catch (cancelled: CancellationException) {
+            runCatching { dest.delete() }
+            throw cancelled
         } catch (e: AttachmentTooLargeException) {
             AppLogger.warning(TAG, "shared file passed the size limit while copying, not staged")
             runCatching { dest.delete() }
             tooLargeCount++
             null
         } catch (e: Exception) {
-            AppLogger.warning(TAG, "copyUriToStaging($uri): ${e.message}")
+            AppLogger.warning(TAG, "copyUriToStaging failed: ${e.message}")
             // A copy that failed half way (disk full) leaves no part behind.
             runCatching { dest.delete() }
             null
