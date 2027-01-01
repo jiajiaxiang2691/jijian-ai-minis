@@ -95,6 +95,24 @@ object SharedShareStore {
             .edit().remove(KEY_PENDING_SHARE).apply()
     }
 
+    /** Delete only named staged files, leaving concurrent shares untouched. */
+    fun deleteStagedFiles(
+        context: Context,
+        names: Set<String>,
+        keep: Set<String> = emptySet(),
+    ) {
+        if (names.isEmpty()) return
+        val dir = sharedFileDirectory(context).canonicalFile
+        names.asSequence()
+            .filter { it !in keep && it.isNotBlank() && File(it).name == it }
+            .forEach { name ->
+                runCatching {
+                    val file = File(dir, name)
+                    if (file.canonicalFile.parentFile == dir && file.isFile) file.delete()
+                }
+            }
+    }
+
     /**
      * Remove staged binary attachments. Call after consumption or on stale buffer.
      *

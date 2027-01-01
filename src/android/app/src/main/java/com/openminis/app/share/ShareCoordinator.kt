@@ -101,17 +101,42 @@ object ShareCoordinator {
             } else {
                 allItems
             }
-            // Clean up staged files for attachment items that were dropped due to the cap.
+            // Remove only attachments that this merge actually evicted. A
+            // directory-wide sweep can delete an unrelated share that is being
+            // staged concurrently or a file owned by another live flow.
             if (capped.size < allItems.size) {
-                // Keep files still referenced by the new buffer or the live buffer.
-                val keepFiles = existingAttachmentNames.toMutableSet()
-                capped.filter { it.kind == PendingShare.Item.Kind.ATTACHMENT }
+                val droppedAttachmentNames = allItems
+                    .take(allItems.size - capped.size)
+                    .filter { it.kind == PendingShare.Item.Kind.ATTACHMENT }
                     .map { it.value }
-                    .forEach { keepFiles.add(it) }
-                SharedShareStore.cleanSharedFiles(context, keepFiles)
+                    .toSet()
+                val keptAttachmentNames = capped
+                    .filter { it.kind == PendingShare.Item.Kind.ATTACHMENT }
+                    .map { it.value }
+                    .toSet()
+                SharedShareStore.deleteStagedFiles(
+                    context,
+                    names = droppedAttachmentNames,
+                    keep = keptAttachmentNames,
+                )
             }
             PendingShare(capped, pending.timestampMs)
         } else {
+            // An expired in-memory buffer is about to be replaced. Its files
+            // are no longer owned by a live share; keep any same-named file
+            // that the incoming pending share still references.
+            if (existing != null) {
+                val expiredAttachmentNames = existingAttachmentNames.toSet()
+                val pendingAttachmentNames = pending.items
+                    .filter { it.kind == PendingShare.Item.Kind.ATTACHMENT }
+                    .map { it.value }
+                    .toSet()
+                SharedShareStore.deleteStagedFiles(
+                    context,
+                    names = expiredAttachmentNames,
+                    keep = pendingAttachmentNames,
+                )
+            }
             AppLogger.info(TAG, "[Share] processPendingShare: buffering ${pending.items.size} item(s)")
             pending
         }
@@ -174,10 +199,11 @@ object ShareCoordinator {
     }
 
     /**
-     * Attachment file names referenced by the live in-memory buffer, if any.
-     * Used to protect them from a directory-wide cleanup triggered by an
-     * unrelated stale record. Empty when nothing is buffered.
+     * Snapshot attachment names owned by the live in-memory buffer. Used to
+     * protect them from cleanup triggered by an unrelated stale record.
+     * Empty when nothing is buffered.
      */
+    @Synchronized
     private fun liveBufferFileNames(): Set<String> =
         buffer?.share?.items
             ?.filter { it.kind == PendingShare.Item.Kind.ATTACHMENT }

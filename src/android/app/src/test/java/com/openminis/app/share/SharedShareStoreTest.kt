@@ -247,6 +247,35 @@ class SharedShareStoreTest {
         assertEquals(attachment("file-55.png"), items.last())
     }
 
+    @Test
+    fun `in-memory cap removes only evicted staged attachments`() {
+        (1..55).forEach { stagedFile("cap-$it.png") }
+        SharedShareStore.savePendingShare(
+            context,
+            share(*(1..45).map { attachment("cap-$it.png") }.toTypedArray()),
+        )
+        ShareCoordinator.processPendingShare(context)
+        SharedShareStore.savePendingShare(
+            context,
+            share(*(46..55).map { attachment("cap-$it.png") }.toTypedArray()),
+        )
+        ShareCoordinator.processPendingShare(context)
+
+        (1..5).forEach {
+            assertFalse(
+                "evicted cap-$it.png must be deleted",
+                File(SharedShareStore.sharedFileDirectory(context), "cap-$it.png").exists(),
+            )
+        }
+        (6..55).forEach {
+            assertTrue(
+                "kept cap-$it.png must survive",
+                File(SharedShareStore.sharedFileDirectory(context), "cap-$it.png").exists(),
+            )
+        }
+        assertEquals(SharedShareStore.MERGE_MAX_ITEMS, drain()!!.items.size)
+    }
+
     /** A stale record on launch is discarded and never buffered. */
     @Test
     fun `a stale persisted share is dropped on launch`() {
