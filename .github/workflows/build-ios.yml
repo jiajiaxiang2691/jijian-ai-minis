@@ -6,6 +6,10 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+# Keep a queued macOS build alive; a newer commit must not cancel it.
+concurrency:
+  group: minis-ios-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: write
 jobs:
