@@ -224,6 +224,29 @@ class SharedShareStoreTest {
         assertNull("consume is one-shot", drain())
     }
 
+    @Test
+    fun `in-memory merge keeps newest items within the same cap as persisted merge`() {
+        SharedShareStore.savePendingShare(context, share(*(1..45).map { text("t$it") }.toTypedArray()))
+        ShareCoordinator.processPendingShare(context)
+        SharedShareStore.savePendingShare(context, share(*(46..55).map { text("t$it") }.toTypedArray()))
+        ShareCoordinator.processPendingShare(context)
+
+        val items = drain()!!.items
+        assertEquals(SharedShareStore.MERGE_MAX_ITEMS, items.size)
+        assertEquals(text("t6"), items.first())
+        assertEquals(text("t55"), items.last())
+    }
+
+    @Test
+    fun `folder-drop buffer also keeps newest items within the merge cap`() {
+        ShareCoordinator.bufferForDraft("draft", (1..55).map { "file-$it.png" })
+        val items = ShareCoordinator.consumeBuffer(context, "draft")!!.items
+
+        assertEquals(SharedShareStore.MERGE_MAX_ITEMS, items.size)
+        assertEquals(attachment("file-6.png"), items.first())
+        assertEquals(attachment("file-55.png"), items.last())
+    }
+
     /** A stale record on launch is discarded and never buffered. */
     @Test
     fun `a stale persisted share is dropped on launch`() {

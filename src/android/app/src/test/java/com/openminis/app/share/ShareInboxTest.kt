@@ -154,14 +154,24 @@ class ShareInboxTest {
         assertFalse("the attachments may just have moved into a send or a queued prompt", clear.contains("ShareInbox"))
     }
 
-    @Test fun `staging a shared file applies the send's size limits`() {
+    @Test fun `staging a shared file applies the send's size limits and rejects a null stream`() {
         val src = ProductionSources.read("share/ShareReceiverActivity.kt")
         val stage = src.substringAfter("private fun copyUriToStaging(").substringBefore("private fun guessExtension(")
         assertTrue(stage.contains("AttachmentLimits.declaredTooLarge(AttachmentSize.of(this, uri), isImage)"))
-        assertTrue(stage.contains("GuardedInputStream(input, AttachmentLimits.limitFor(isImage)).copyTo(out, 64 * 1024)"))
+        assertTrue(stage.contains("GuardedInputStream(it, AttachmentLimits.limitFor(isImage)).copyTo(out, 64 * 1024)"))
+        assertTrue(stage.contains("if (input == null)"))
+        assertTrue(stage.contains("return null"))
         assertTrue(stage.contains("catch (e: AttachmentTooLargeException)"))
         assertEquals("a failed or refused copy leaves no part behind", 2, stage.split("runCatching { dest.delete() }").size - 1)
         assertTrue(src.contains("com.openminis.app.R.string.attachment_too_large"))
+    }
+
+    @Test fun `share diagnostics never log the shared text itself`() {
+        val coordinator = ProductionSources.read("share/ShareCoordinator.kt")
+        val logger = coordinator.substringAfter("private fun logBufferState(").substringBefore("private fun liveBufferFileNames(")
+        assertTrue(logger.contains("item.value.length"))
+        assertFalse("raw shared values must not be interpolated into logs", logger.contains("v.take("))
+        assertFalse(logger.contains("DIAG_VALUE_PREVIEW"))
     }
 
     @Test fun `the app sweeps the inbox once at start, off the main thread`() {
