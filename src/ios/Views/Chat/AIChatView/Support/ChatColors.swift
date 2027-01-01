@@ -130,6 +130,28 @@ enum SkinPreset: String, CaseIterable, Identifiable {
     }
 
     var accent: Color { dynamic(accentHex) }
+
+    /// Black or white for content sitting ON the accent, picked by actual
+    /// WCAG contrast ratio (mirrors Android ThemePreset.contentOn; a fixed
+    /// luminance cutoff chose white over several dark-mode accents).
+    var onAccent: Color {
+        Color(UIColor { traits in
+            let hex = traits.userInterfaceStyle == .dark ? self.accentHex.1 : self.accentHex.0
+            func luminance(_ hex: UInt32) -> CGFloat {
+                func linear(_ channel: UInt32) -> CGFloat {
+                    let v = CGFloat(channel) / 255
+                    return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+                }
+                return 0.2126 * linear((hex >> 16) & 0xFF)
+                    + 0.7152 * linear((hex >> 8) & 0xFF)
+                    + 0.0722 * linear(hex & 0xFF)
+            }
+            let bg = luminance(hex)
+            let blackContrast = (bg + 0.05) / 0.05
+            let whiteContrast = 1.05 / (bg + 0.05)
+            return blackContrast >= whiteContrast ? .black : .white
+        })
+    }
     var background: Color { dynamic(bgHex) }
     var card: Color { dynamic(cardHex) }
     var text: Color { dynamic(textHex) }
@@ -189,6 +211,11 @@ enum ChatColors {
     }
     static var accent: Color {
         isClassic ? Color(UIColor.label) : skin.accent
+    }
+    /// Foreground on accent/sendButton backgrounds. Classic keeps the
+    /// systemBackground inverse; skins use WCAG-picked black/white.
+    static var onAccent: Color {
+        isClassic ? Color(UIColor.systemBackground) : skin.onAccent
     }
     static var sendButton: Color {
         isClassic ? Color(UIColor.label) : skin.accent
