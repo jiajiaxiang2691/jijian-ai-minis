@@ -8,10 +8,10 @@ extension AIChatViewModel {
 
     // MARK: - Auto-Retry on Network Errors
 
-    static let retryDelays = [3, 5, 10, 15, 30]
+    static let retryDelays = [2, 5, 10, 20, 40]
 
     /// [T-fallback-503-budget] Budget for a transient the SERVER answered with
-    /// a 5xx (`isServerCapacityTransient`). Waiting 63s across five attempts is
+    /// a 5xx (`isServerCapacityTransient`). Waiting 77s across five attempts is
     /// the right shape for a flaky link, but the wrong one for "this deployment
     /// has no workers": another group member is likely free right now, so try
     /// twice, briefly, then let the caller fall back. Only reached in a group
@@ -26,11 +26,12 @@ extension AIChatViewModel {
     /// 5xx status AND only inside a group. Deliberately not applied to every
     /// `transientError`: a dropped connection, a DNS failure, a TTFB stall or
     /// an empty response carries no status code, and switching models does not
-    /// fix any of them — those keep the full 3/5/10/15/30s ladder. `always`
+    /// fix any of them — those keep the full 2/5/10/20/40s ladder. `always`
     /// never reaches here (it falls back before auto-retry), and `rateLimited`
     /// / `providerError` are `isFallbackable` and never reach here either.
     nonisolated static func retryDelaysFor(error: Error, hasGroup: Bool) -> [Int] {
-        guard hasGroup, (error as? LLMError)?.isServerCapacityTransient == true else {
+        guard hasGroup, (error as? LLMError)?.isServerCapacityTransient == true,
+              (error as? LLMError)?.isConcurrencyLimited != true else {
             return retryDelays
         }
         return serverCapacityRetryDelays
@@ -696,7 +697,7 @@ extension AIChatViewModel {
                 // [T-fallback-503-budget] The short ladder is only worth taking
                 // when there is somewhere to fall back TO. Gating on "has a
                 // group" alone cut a single-member group (or one whose other
-                // members are disabled / uncredentialed / hidden) from 63s to
+                // members are disabled / uncredentialed / hidden) from 77s to
                 // ~7s and then threw with nowhere to go — strictly worse than
                 // the full ladder it used to get. Ask the router, which applies
                 // the same availability filter the fallback branch will.
@@ -992,7 +993,7 @@ extension AIChatViewModel {
 /// no member to move to (a one-member group, or every other member unusable
 /// or already tried), that used to mean "fail at once": a network blip
 /// (-1001/-1004/-1005/-1009/-1200, `LLMError.isRetryable`) skipped the
-/// 3/5/10/15/30 s ladder the limited strategy gives it and ended the turn,
+/// 2/5/10/20/40 s ladder the limited strategy gives it and ended the turn,
 /// and a stream that broke midway was re-sent once with no wait. Field
 /// report 2026-11-06: 39 transport failures in a day, every one shown to the
 /// user. Now such an error gets the ladder once; everything else is
