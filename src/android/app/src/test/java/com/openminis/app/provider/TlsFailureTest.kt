@@ -56,7 +56,7 @@ class TlsFailureTest {
 
     @Test fun `the error is not retried on the same model, may fall back, never splits`() {
         val err = LLMError.CertificateError("relay.example.cn", Kind.UNTRUSTED, SSLHandshakeException("Trust anchor for certification path not found."))
-        assertFalse("1-2-4 s retries cannot fix a certificate", err.isRetryable)
+        assertFalse("2-5-10-20-40 s retries cannot fix a certificate", err.isRetryable)
         assertFalse(err.isNetworkError)
         assertTrue("another group member is usually another host", err.isFallbackable)
         assertFalse(ChatViewModel.shouldSplitOnError(err))
