@@ -59,13 +59,35 @@ enum LLMError: LocalizedError {
         return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut
     }
 
+    /// The provider refused because too many requests are in flight for
+    /// this key/account (concurrency cap), whatever HTTP status it used.
+    /// Wording-based on purpose: relays report this as 400/403/429/503
+    /// with prose like "concurrency limit" / "too many concurrent
+    /// requests" / 并发 / 排队. A plain 401/403 auth failure carries none
+    /// of these phrases and stays non-retryable.
+    var isConcurrencyLimited: Bool {
+        if case .rateLimited = self { return false }
+        let text = (errorDescription ?? "").lowercased()
+        let phrases = [
+            "concurrency", "concurrent", "too many requests",
+            "too many pending", "pending requests", "request queue",
+            "queued requests", "queue is full", "并发", "排队", "请求过多",
+        ]
+        return phrases.contains { text.contains($0) }
+    }
+
     /// Errors that should be retried with countdown on the same provider.
-    /// Includes both network errors and transient server-side errors (5xx).
+    /// Includes both network errors and transient server-side errors (5xx),
+    /// plus concurrency-cap refusals (they clear once in-flight requests
+    /// finish). Auth failures (401/403) retry only when the message
+    /// explicitly says concurrency.
     var isRetryable: Bool {
         switch self {
         case .networkError, .transientError:
             return true
-        case .invalidAPIKey, .providerError, .decodingError, .rateLimited, .cancelled, .unknown:
+        case .invalidAPIKey, .providerError, .unknown:
+            return isConcurrencyLimited
+        case .decodingError, .rateLimited, .cancelled:
             return false
         }
     }
@@ -86,6 +108,7 @@ enum LLMError: LocalizedError {
     }
 
     var isFallbackable: Bool {
+        if isConcurrencyLimited { return false }
         switch self {
         case .rateLimited, .invalidAPIKey, .providerError:
             return true
