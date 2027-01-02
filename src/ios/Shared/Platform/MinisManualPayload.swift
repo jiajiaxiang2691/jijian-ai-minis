@@ -4978,7 +4978,7 @@ Verbatim (`<x>` = filled in). Empty-reply and context-full texts: errors/context
 | `Rate limited — please try again later (HTTP 429, retry after <n> s: <detail>)` | quota / concurrency limit (parts in parentheses only when sent) | Wait. Retried once after Retry-After (5 s default, only if ≤30 s) when no other group model exists. |
 | `<cause>; the retry was rate limited (HTTP 429 …)` | a re-send after a timeout got 429 (e.g. a local server still busy) | Wait, then Retry; raise "Response idle timeout" for slow local models. |
 | `This may be a GLM Coding Plan key, which works only on the Coding Plan endpoint: …` | appended to a Zhipu 429 code 1113 | Use base URL …/api/coding/paas/v4 or the Zhipu template's Coding Plan. |
-| `Service temporarily unavailable: HTTP <500/502/503/504/529>: <body>` | upstream overloaded | Auto-retry 3, 5, 10, 15, 30 s (in a group a 5xx gets 2, 5 s), then fallback. |
+| `Service temporarily unavailable: HTTP <500/502/503/504/529>: <body>` | upstream overloaded | Auto-retry 2, 5, 10, 20, 40 s (in a group a 5xx gets 2, 5 s), then fallback. |
 | `Service temporarily unavailable: Server returned an empty response (overloaded or upstream error)` | HTTP 200 with no content | retried like a 5xx |
 | `Network error: <system text>` | DNS, TLS, timeout, proxy | retried; check network / route. A timeout while writing a big file gets an extra hint about smaller chunks. |
 | `Decoding error: <text>` | relay returned a non-standard body | try the other API Format / protocol |
@@ -5485,7 +5485,7 @@ Settings → providers (`minis://settings/providers`) → Add Provider. Exact er
 - 401/403 → "Invalid API key: HTTP 401: …": wrong/expired key, wrong base URL for that key (e.g. coding-plan key on the pay-as-you-go host), or the relay rejected the client. Not retried; a group moves to its next model.
 - 400/404/other 4xx → "Provider error: [400] <relay message>" (OpenAI type) or "Provider error: <message>" (Anthropic type). 404 is usually a wrong path (/v1 switch, wrong API Format, wrong model id). A 400 whose text says the input is too long is treated as context overflow.
 - 429 → "Rate limited — please try again later (HTTP 429…)": waits Retry-After (default 5 s, ≤30 s) and retries once when there is no other group member.
-- 500/502/503/504/529, network errors, empty stream → auto-retry with a "Retry in Ns (k/5)" countdown (3, 5, 10, 15, 30 s = k/5; in a group a 5xx gets 2 and 5 s = k/2), then the group's next model; the trail line says "Retries exhausted".
+- 500/502/503/504/529, network errors, empty stream → auto-retry with a "Retry in Ns (k/5)" countdown (2, 5, 10, 20, 40 s = k/5; in a group a 5xx gets 2 and 5 s = k/2), then the group's next model; the trail line says "Retries exhausted".
 - Empty reply → "Model returned an empty response. Please try again or switch models." (context variant: errors/context-errors.md).
 - Read the relay's own message first; it usually names the cause.
 
@@ -7234,7 +7234,7 @@ Settings → providers (`minis://settings/providers`) → Add Provider. Exact er
 - 401/403 → "Invalid API key: HTTP 401: …": wrong/expired key, wrong base URL for that key (e.g. coding-plan key on the pay-as-you-go host), or the relay rejected the client. Not retried; a group moves to its next model.
 - 400/404/other 4xx → "Provider error: [400] <relay message>" (OpenAI type) or "Provider error: <message>" (Anthropic type). 404 is usually a wrong path (/v1 switch, wrong API Format, wrong model id). A 400 whose text says the input is too long is treated as context overflow.
 - 429 → "Rate limited — please try again later (HTTP 429…)": waits Retry-After (default 5 s, ≤30 s) and retries once when there is no other group member.
-- 500/502/503/504/529, network errors, empty stream → auto-retry with a "Retry in Ns (k/5)" countdown (3, 5, 10, 15, 30 s = k/5; in a group a 5xx gets 2 and 5 s = k/2), then the group's next model; the trail line says "Retries exhausted".
+- 500/502/503/504/529, network errors, empty stream → auto-retry with a "Retry in Ns (k/5)" countdown (2, 5, 10, 20, 40 s = k/5; in a group a 5xx gets 2 and 5 s = k/2), then the group's next model; the trail line says "Retries exhausted".
 - Empty reply → "Model returned an empty response. Please try again or switch models." (context variant: errors/context-errors.md).
 - Read the relay's own message first; it usually names the cause.
 
