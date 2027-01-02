@@ -38,7 +38,7 @@ class RateLimitRetryTest {
         assertEquals(120, LLMError.RateLimited(retryAfterSec = 120).sameModelRetryDelaySec)
         assertNull(LLMError.RateLimited(retryAfterSec = 121).sameModelRetryDelaySec)
         assertTrue(
-            LLMError.RateLimited(retryAfterSec = 300).message!!.contains("wait 300 s"),
+            LLMError.RateLimited(retryAfterSec = 300).message.contains("wait 300 s"),
         )
     }
 
@@ -103,14 +103,14 @@ class RateLimitRetryTest {
         )
     }
 
-    @Test fun `a re-send after a timeout waits 3 s, other retries keep the 1-2-4 ladder`() {
+    @Test fun `a re-send after a timeout waits 3 s, other retries keep the 2-5-10-20-40 ladder`() {
         val vm = com.openminis.app.ui.chat.ChatViewModel
         val timeout = LLMError.TransientError("No response from the server 120 seconds after the request — it had not started answering")
         val readTimeout = LLMError.NetworkError(java.net.SocketTimeoutException("timeout"))
         val http503 = LLMError.TransientError("[503] busy", httpStatus = 503)
         val reset = LLMError.NetworkError(java.io.IOException("connection reset"))
-        assertEquals(listOf(3, 3, 1, 1), listOf(timeout, readTimeout, http503, reset).map { vm.autoRetryDelaySec(0, it) })
-        assertEquals(listOf(2, 4), listOf(1, 2).map { vm.autoRetryDelaySec(it, timeout) })
+        assertEquals(listOf(3, 3, 2, 2), listOf(timeout, readTimeout, http503, reset).map { vm.autoRetryDelaySec(0, it) })
+        assertEquals(listOf(5, 10), listOf(1, 2).map { vm.autoRetryDelaySec(it, timeout) })
         val src = ProductionSourcesProbe.chatViewModel()
         assertTrue(src.contains("val delaySec = autoRetryDelaySec(retryAttempt, actual)"))
         assertTrue("the agent loop hands the request size to the provider",
@@ -124,6 +124,17 @@ class RateLimitRetryTest {
         assertTrue(src.contains("val sameModelFirst = limited != null && limitedWait != null &&\n" +
             "                        _selectedGroupId.value == null"))
         assertTrue(src.contains("val nextCandidate = if (!shouldFallback || sameModelFirst) {"))
+    }
+
+    @Test fun `concurrency wording retries five times, plain auth does not`() {
+        val vm = com.openminis.app.ui.chat.ChatViewModel
+        assertEquals(listOf(2, 5, 10, 20, 40), vm.AUTO_RETRY_DELAYS_SEC.toList())
+        val conc = LLMError.ProviderError("[403] concurrency limit exceeded", httpStatus = 403)
+        assertTrue(conc.isConcurrencyLimited && conc.isRetryable && !conc.isFallbackable)
+        val concCn = LLMError.InvalidApiKey("HTTP 403: 并发数已达上限，请排队")
+        assertTrue(concCn.isRetryable && !concCn.isFallbackable)
+        val auth = LLMError.InvalidApiKey("HTTP 401: invalid api key")
+        assertTrue(!auth.isRetryable && auth.isFallbackable)
     }
 }
 
