@@ -38,7 +38,7 @@ class RateLimitRetryTest {
         assertEquals(120, LLMError.RateLimited(retryAfterSec = 120).sameModelRetryDelaySec)
         assertNull(LLMError.RateLimited(retryAfterSec = 121).sameModelRetryDelaySec)
         assertTrue(
-            LLMError.RateLimited(retryAfterSec = 300).message.contains("wait 300 s"),
+            LLMError.RateLimited(retryAfterSec = 300).message!!.contains("wait 300 s"),
         )
     }
 
