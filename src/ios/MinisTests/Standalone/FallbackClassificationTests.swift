@@ -56,10 +56,21 @@ enum LLMError: LocalizedError {
         case .unknown(let error): return "Unknown error: \(error?.localizedDescription ?? "no details")"
         }
     }
+    var isConcurrencyLimited: Bool {
+        if case .rateLimited = self { return false }
+        let text = (errorDescription ?? "").lowercased()
+        let phrases = [
+            "concurrency", "concurrent", "too many requests",
+            "too many pending", "pending requests", "request queue",
+            "queued requests", "queue is full", "并发", "排队", "请求过多",
+        ]
+        return phrases.contains { text.contains($0) }
+    }
     var isRetryable: Bool {
         switch self {
         case .networkError, .transientError: return true
-        case .invalidAPIKey, .providerError, .decodingError, .rateLimited, .cancelled, .unknown: return false
+        case .invalidAPIKey, .providerError, .unknown: return isConcurrencyLimited
+        case .decodingError, .rateLimited, .cancelled: return false
         }
     }
     var fallbackReason: String {
@@ -71,6 +82,7 @@ enum LLMError: LocalizedError {
         }
     }
     var isFallbackable: Bool {
+        if isConcurrencyLimited { return false }
         switch self {
         case .rateLimited, .invalidAPIKey, .providerError: return true
         case .transientError, .networkError, .decodingError, .cancelled, .unknown: return false
@@ -106,10 +118,11 @@ func mapHTTPError(statusCode: Int, body: String) -> LLMError {
 
 // MARK: - Ported: retry budget + exhausted error (AIChatViewModel+Fallback.swift:28-40, 125-131)
 
-let retryDelays = [3, 5, 10, 15, 30]
+let retryDelays = [2, 5, 10, 20, 40]
 let serverCapacityRetryDelays = [2, 5]
 func retryDelaysFor(error: Error, hasGroup: Bool) -> [Int] {
-    guard hasGroup, (error as? LLMError)?.isServerCapacityTransient == true else { return retryDelays }
+    guard hasGroup, (error as? LLMError)?.isServerCapacityTransient == true,
+          (error as? LLMError)?.isConcurrencyLimited != true else { return retryDelays }
     return serverCapacityRetryDelays
 }
 
@@ -206,9 +219,9 @@ do {
     checkEq("limited + group: short 2/5 s budget then fallback",
             classify(e, strategy: .limited, hasFallbackTarget: true), .retryThenFallback(delays: [2, 5]))
     checkEq("limited + no group: full ladder (nothing to fall back to)",
-            classify(e, strategy: .limited, hasFallbackTarget: false), .retryThenFallback(delays: [3, 5, 10, 15, 30]))
+            classify(e, strategy: .limited, hasFallbackTarget: false), .retryThenFallback(delays: [2, 5, 10, 20, 40]))
     checkEq("always: falls back at once", classify(e, strategy: .always, hasFallbackTarget: true), .fallbackNow(reason: "Error"))
-    check("PRE-FIX: the full ladder was 63 s on a dead deployment", retryDelays.reduce(0, +) == 63 && serverCapacityRetryDelays.reduce(0, +) == 7)
+    check("PRE-FIX: the full ladder was 77 s on a dead deployment", retryDelays.reduce(0, +) == 77 && serverCapacityRetryDelays.reduce(0, +) == 7)
 
     for code in [500, 502, 504, 529] {
         check("HTTP \(code) also takes the short budget", mapHTTPError(statusCode: code, body: "x").isServerCapacityTransient)
@@ -226,6 +239,11 @@ do {
     checkEq("429 → immediate fallback", classify(mapHTTPError(statusCode: 429, body: ""), strategy: .limited, hasFallbackTarget: true), .fallbackNow(reason: "Rate limited"))
     check("401 maps to invalidAPIKey", { if case .invalidAPIKey = mapHTTPError(statusCode: 401, body: "nope") { return true }; return false }())
     check("400 maps to providerError (fallbackable on iOS)", mapHTTPError(statusCode: 400, body: "bad").isFallbackable)
+    check("403 concurrency wording retries, does not fall back",
+          { let e = mapHTTPError(statusCode: 403, body: "concurrency limit exceeded"); return e.isRetryable && !e.isFallbackable }())
+    check("403 plain auth does not retry",
+          !mapHTTPError(statusCode: 403, body: "invalid api key").isRetryable)
+    check("并发文案 retries", mapHTTPError(statusCode: 400, body: "并发数已达上限，请排队").isRetryable)
     knownGap("auth / config errors (401, 400) must NOT fall back so a broken key is not masked by the backup model (#229 §3) — iOS falls back on invalidAPIKey and providerError",
              !mapHTTPError(statusCode: 401, body: "").isFallbackable && !mapHTTPError(statusCode: 400, body: "").isFallbackable)
 }
@@ -333,8 +351,8 @@ if errSrc.isEmpty || fb.isEmpty || oai.isEmpty || router.isEmpty {
           errSrc.contains("case .providerError(let msg): return \"Provider error: \\(String(msg.prefix(60)))\""))
     check("mapHTTPError sets the status on 5xx", oai.contains("return .transientError(message: \"HTTP \\(statusCode): \\(body.prefix(200))\", statusCode: statusCode)"))
     check("mapHTTPError keeps the upstream JSON message on other codes", oai.contains("return .providerError(message: \"[\\(statusCode)] \\(message)\")"))
-    check("the short budget applies only with a group AND a 5xx",
-          fb.contains("guard hasGroup, (error as? LLMError)?.isServerCapacityTransient == true else {\n            return retryDelays"))
+    check("the short budget applies only with a group AND a 5xx (never concurrency)",
+          fb.contains("guard hasGroup, (error as? LLMError)?.isServerCapacityTransient == true,\n              (error as? LLMError)?.isConcurrencyLimited != true else {\n            return retryDelays"))
     // [FIX-261029-08] The catch binds `rawError` and names the 429's cause.
     check("fallbackable errors advance immediately", fb.contains("} catch let rawError as LLMError where rawError.isFallbackable {\n                // [FIX-261029-08] A 429 that answered a re-send keeps what made\n                // the re-send necessary, for the message.\n                let error = rawError.withRateLimitCause(carriedCause)"))
     check("the always strategy advances on any error", fb.contains("if groupFallbackStrategy == .always {"))

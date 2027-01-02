@@ -216,7 +216,7 @@ check("every agent-loop stream is given the request size",
       && fb.contains("promptTokens: lastContextTokens"))
 check("a re-send after a broken stream waits the ladder's first step (3 s) instead of going at once",
       fb.contains("for attempt in (afterAbandoned == nil ? 0 : 1)...retryDelays.count {")
-      && loop.contains("afterAbandoned: streamError") && source("Agent/Chat/AIChatViewModel+Fallback.swift").contains("static let retryDelays = [3, 5, 10, 15, 30]"))
+      && loop.contains("afterAbandoned: streamError") && source("Agent/Chat/AIChatViewModel+Fallback.swift").contains("static let retryDelays = [2, 5, 10, 20, 40]"))
 check("a 429 with no other model waits and retries the same model with backoff",
       fb.components(separatedBy: "try await waitBeforeRateLimitRetry(").count - 1 == 3
       && fb.contains("rateLimitRetryCount < RateLimitInfo.maxRateLimitRetries"))

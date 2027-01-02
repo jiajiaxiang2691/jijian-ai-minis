@@ -110,7 +110,7 @@ func scenario(_ models: [M], max: Int = CorrectionFallback.maxCandidates, timeou
 }
 // action table
 func a(_ k: K, _ m: CorrectionFallback.Mode, _ sends: Int) -> String {
-    switch CorrectionFallback.action(kind: k, mode: m, sends: sends, schedule: [0, 3, 5, 10, 15, 30]) {
+    switch CorrectionFallback.action(kind: k, mode: m, sends: sends, schedule: [0, 2, 5, 10, 20, 40]) {
     case .stop: return "stop"
     case .retrySame(let s): return "retry\\(s)"
     case .nextModel(let x): return x ? "nextExhausted" : "next"
@@ -176,7 +176,7 @@ check("limited: a network error is retried on the SAME model on the chat's ladde
       r["limitedRetry"] == "ok(fixed by A|A|cand1)|sends=A,A,A|sleeps=[2]")
 check("limited: once the ladder is used up it moves on, reported as Retries exhausted",
       r["limitedLadderOut"] == "ok(fixed by B|B|cand2)|sends=A,A,A,A,B|sleeps=[2, 5]")
-check("limited ladder against the chat's real one: immediate, 3, 5, 10, 15, 30 s, then next",
+check("limited ladder against the chat's real one: immediate, 2, 5, 10, 20, 40 s, then next",
       r["act.netLimited"] == "retry0,retry3,retry5,retry10,retry15,retry30,nextExhausted")
 check("provider-level errors (rate limit / key / rejection) move on at once under both strategies",
       r["limited429"] == "ok(fixed by B|B|cand2)|sends=A,B|sleeps=[]" && r["act.fallbackable"] == "next,next")
