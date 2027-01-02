@@ -120,12 +120,31 @@ sealed class LLMError(message: String, cause: Throwable? = null) : Exception(mes
     /** Pure connectivity failure — the request didn't land at all. */
     val isNetworkError: Boolean get() = this is NetworkError
 
-    /** Worth retrying on the same provider (bounded backoff). */
-    val isRetryable: Boolean get() = this is NetworkError || this is TransientError
+    /**
+     * The provider refused because too many requests are in flight for
+     * this key/account (concurrency cap), whatever HTTP status it used.
+     * Wording-based: relays report this as 400/403/429/503 with prose
+     * like "concurrency limit" / "too many concurrent requests" / 并发 /
+     * 排队. A plain 401/403 auth failure carries none of these phrases
+     * and stays non-retryable. Mirrors iOS `isConcurrencyLimited`.
+     */
+    val isConcurrencyLimited: Boolean
+        get() {
+            if (this is RateLimited) return false
+            val text = (message ?: "").lowercase()
+            return CONCURRENCY_PHRASES.any { it in text }
+        }
 
-    /** Should immediately fall back to the next model in the group — same model won't help. */
-    val isFallbackable: Boolean get() =
-        this is RateLimited || this is InvalidApiKey || this is ProviderError || this is CertificateError
+    /** Worth retrying on the same provider (bounded backoff). Auth
+     *  failures (401/403) retry only on explicit concurrency wording. */
+    val isRetryable: Boolean
+        get() = this is NetworkError || this is TransientError || isConcurrencyLimited
+
+    /** Should immediately fall back to the next model in the group — same model won't help.
+     *  Concurrency refusals retry on the same model first instead. */
+    val isFallbackable: Boolean
+        get() = !isConcurrencyLimited &&
+            (this is RateLimited || this is InvalidApiKey || this is ProviderError || this is CertificateError)
 
     /**
      * [T-android-503-fallback] A confirmed HTTP 5xx from the provider, as a
@@ -164,6 +183,11 @@ sealed class LLMError(message: String, cause: Throwable? = null) : Exception(mes
          * inside the provider's prose.
          */
         val LEADING_STATUS = Regex("""^\[(\d{3})\]""")
+        val CONCURRENCY_PHRASES = listOf(
+            "concurrency", "concurrent", "too many requests",
+            "too many pending", "pending requests", "request queue",
+            "queued requests", "queue is full", "并发", "排队", "请求过多",
+        )
     }
 
     /** Short user-facing reason shown when a fallback engages. */
