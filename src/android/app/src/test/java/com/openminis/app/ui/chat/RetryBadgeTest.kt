@@ -9,8 +9,8 @@ import org.junit.Test
 import java.io.File
 
 /**
- * [T-android-retry-badge] An automatic retry shows a yellow "↻ n/3" badge in
- * front of "<name> is thinking…" instead of a red "<error> — retrying (n/3)…"
+ * [T-android-retry-badge] An automatic retry shows a yellow "↻ n/5" badge in
+ * front of "<name> is thinking…" instead of a red "<error> — retrying (n/5)…"
  * bar; tapping it lists this generation's retries, which live in memory only.
  */
 class RetryBadgeTest {
