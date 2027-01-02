@@ -4,7 +4,7 @@ import XCTest
 /// [T-fallback-503-budget] A provider that answers HTTP 503 (`no_available_workers`,
 /// circuit breaker open) means THIS deployment has no capacity — another member of
 /// the group probably does. The old `limited` path spent the full network ladder
-/// (3/5/10/15/30s = 63s) on the same model before falling back, which read as
+/// (2/5/10/20/40s = 77s) on the same model before falling back, which read as
 /// "fallback never happened". These tests pin the new split:
 ///
 ///   - a transient the SERVER produced with a 5xx, inside a group → short budget;
@@ -71,7 +71,7 @@ final class Fallback503BudgetTests: XCTestCase {
     // MARK: - Budget selection (what `limited` actually spends before falling back)
 
     /// Scenario 1: limited + HTTP 503 → short budget, then the caller falls back.
-    /// Two attempts at 2s and 5s = 7s, versus 63s before.
+    /// Two attempts at 2s and 5s = 7s, versus 77s before.
     @MainActor
     func testHTTP503InAGroupGetsTheShortBudget() {
         let e = Minis.LLMError.transientError(message: "HTTP 503: no_available_workers", statusCode: 503)
