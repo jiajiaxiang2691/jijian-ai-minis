@@ -713,10 +713,10 @@ class ChatViewModel(
         /// `ToolInputDelta`. Drained on preflight failure for diagnosis.
         private const val TOOL_INPUT_CHUNK_RING_MAX = 10
         /**
-         * Auto-retry backoff schedule (seconds). Mirrors iOS retryDelays, scaled to task spec: 1s → 2s → 4s.
+         * Auto-retry backoff schedule (seconds). Mirrors iOS retryDelays: 2s → 5s → 10s → 20s → 40s (5 retries).
          * Also the voice correction's same-model retries (CorrectionFallback), so the two agree.
          */
-        internal val AUTO_RETRY_DELAYS_SEC = intArrayOf(1, 2, 4)
+        internal val AUTO_RETRY_DELAYS_SEC = intArrayOf(2, 5, 10, 20, 40)
 
         /**
          * [PAR-261111-04] What memory_write answers while /memory is off. Off
@@ -13611,8 +13611,7 @@ class ChatViewModel(
                     // `model_not_found` to ProviderError) keeps falling back
                     // immediately rather than newly sitting through three
                     // same-model retries that its own body says are pointless.
-                    val isTransient = actual is com.openminis.app.data.model.LLMError.NetworkError ||
-                        actual is com.openminis.app.data.model.LLMError.TransientError
+                    val isTransient = (actual as? com.openminis.app.data.model.LLMError)?.isRetryable == true
                     if (isTransient && retryAttempt < AUTO_RETRY_DELAYS_SEC.size) {
                         // [T-android-stop-retry-countdown] A stopped turn must
                         // not start a countdown: the failure it would show is
@@ -13630,10 +13629,10 @@ class ChatViewModel(
                         withContext(Dispatchers.Main) {
                             _autoRetryAttempt.value = retryAttempt
                             _autoRetryMax.value = AUTO_RETRY_DELAYS_SEC.size
-                            // [T-android-retry-badge] No red "<error> — retrying (n/3)…"
+                            // [T-android-retry-badge] No red "<error> — retrying (n/5)…"
                             // bar any more: a retry is not a failure the user acts on,
                             // and the bar vanished afterwards with no trace. The row
-                            // shows "<name> is thinking…" with a yellow "↻ n/3" badge
+                            // shows "<name> is thinking…" with a yellow "↻ n/5" badge
                             // (autoRetryAttempt), whose sheet lists this generation's
                             // retries. Only a final failure, after the ladder and any
                             // fallback, reaches the error banner (unchanged).
@@ -13662,7 +13661,7 @@ class ChatViewModel(
                         } catch (ce: CancellationException) {
                             // [T-android-stop-retry-countdown] Stopped
                             // mid-countdown. Reset the counters the countdown
-                            // owns; the row's "… retrying (n/3)…" error is
+                            // owns; the row's "… retrying (n/5)…" error is
                             // taken down by cancelStream, which runs on Main
                             // while that row is still the last assistant row
                             // (clearing it from here could land on a queued
@@ -13697,7 +13696,7 @@ class ChatViewModel(
                             // value is overwritten cleanly (no duplication).
                             // [T-retry-badge-awaiting] Still awaiting the retried
                             // request: with text already on screen, the "… is
-                            // thinking" row (and its "↻ n/3" badge) shows only
+                            // thinking" row (and its "↻ n/5" badge) shows only
                             // while isAwaitingModelResponse is set. iOS 5538cc6b3
                             // sets it at the same point; the next chunk clears it.
                             withContext(Dispatchers.Main) {
@@ -19603,7 +19602,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             flushAllStreamingDeltas()
         }
         // [T-android-stop-retry-countdown] Stop during an auto-retry countdown:
-        // the countdown wrote "<error> — retrying (n/3)…" onto the row and only
+        // the countdown wrote "<error> — retrying (n/5)…" onto the row and only
         // clears it after the delay completes, which a cancelled job never
         // reaches. Take it down here, the same as the model-switch cancel does,
         // so the row does not keep a transient error nothing will advance.
